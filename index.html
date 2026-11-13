@@ -6,9 +6,25 @@
 <title>Matthew Peak</title>
 <meta name="description" content="Matthew Peak is a software engineer and trader in New York.">
 <meta name="theme-color" content="#eff1f5">
+<link rel="canonical" href="https://matthewpeak.io/">
+<link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png">
+<link rel="icon" type="image/png" sizes="512x512" href="/icon-512.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://matthewpeak.io/">
+<meta property="og:title" content="Matthew Peak">
+<meta property="og:description" content="Software engineer and trader in New York.">
+<meta property="og:image" content="https://matthewpeak.io/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="MATTHEW PEAK in glossy black liquid ink">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Matthew Peak">
+<meta name="twitter:description" content="Software engineer and trader in New York.">
+<meta name="twitter:image" content="https://matthewpeak.io/og.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Shippori+Mincho+B1:wght@800&family=Michroma&family=Space+Mono:wght@400;700&family=Geist:wght@700;900&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Shippori+Mincho+B1:wght@800&family=Space+Mono:wght@700&display=swap" rel="stylesheet">
 <style>
   :root { --bg: #eff1f5; --ink: #0d0d0d; }
   html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink); overflow: hidden; }
@@ -46,26 +62,22 @@
 </div>
 
 <script>
-function showErr(e){ const d=document.createElement('pre'); d.style.cssText='position:fixed;left:8px;top:8px;font:11px monospace;color:#a00;white-space:pre-wrap;max-width:90vw;z-index:9'; d.textContent=String(e && (e.stack||e.message) || e); document.body.appendChild(d); }
+const DEBUG = /debug/.test(location.hash);
+// errors are only drawn on the page in #debug; visitors never see them
+function showErr(e){ if (!DEBUG) { console.error(e); return; } const d=document.createElement('pre'); d.style.cssText='position:fixed;left:8px;top:8px;font:11px monospace;color:#a00;white-space:pre-wrap;max-width:90vw;z-index:9'; d.textContent=String(e && (e.stack||e.message) || e); document.body.appendChild(d); }
 addEventListener('error', e => showErr(e.error || e.message));
 addEventListener('unhandledrejection', e => showErr(e.reason));
 (async () => {
   const NAME = 'Matthew Peak';
   const BIO = 'Software engineer and trader in New York. Previously built OTC derivatives risk systems at Goldman Sachs and co-founded an algorithmic market-making firm. Now building AI agents.';
   const LINKS = ['github', 'linkedin'];
-  // type: Evangelion-style title cards (heavy Japanese mincho, squeezed narrow, all caps) over a terminal mono, or a
-  // Ghost in the Shell style wide techno face; #geist keeps the original
+  // type: Evangelion-style title cards (heavy Japanese mincho, squeezed narrow, all caps) over a terminal mono
   const TYPES = {
     eva:   { name: { fam: '"Shippori Mincho B1", "Times New Roman", serif', w: 800, sx: 0.74, ls: -0.01, up: true, vw: 0.15, max: 230 },
              bio:  { fam: '"Space Mono", ui-monospace, Menlo, monospace', w: 700, sx: 1, ls: -0.03 } },
-    gits:  { name: { fam: 'Michroma, "Arial Black", sans-serif', w: 400, sx: 1, ls: -0.02, up: true, vw: 0.07, max: 120 },
-             bio:  { fam: '"Space Mono", ui-monospace, Menlo, monospace', w: 700, sx: 1, ls: -0.03 } },
-    geist: { name: { fam: 'Geist, "Helvetica Neue", Helvetica, Arial, sans-serif', w: 900, sx: 1, ls: -0.05, up: false, vw: 0.105, max: 180 },
-             bio:  { fam: 'Geist, "Helvetica Neue", Helvetica, Arial, sans-serif', w: 700, sx: 1, ls: -0.01 } },
   };
   const TYPE = TYPES.eva;
   const NAME0 = 0, BIO0 = 16; // letter index ranges
-  const DEBUG = /debug/.test(location.hash);
 
   const canvas = document.getElementById('c');
   const linkEls = [...document.querySelectorAll('.lk')];
@@ -509,8 +521,17 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     tgtP.forEach((p, j) => { p.cap = tcap[j]; });
     const order = drops.slice().sort((a, b) => a.ts - b.ts);
     const NT = tgtP.length, d2 = (d, j) => { const dx = tgtP[j].x - d.px, dy = tgtP[j].y - d.py; return dx * dx + dy * dy; };
-    order.forEach(d => {
-      [d.px, d.py] = ball(d, d.ts);
+    order.forEach(d => { [d.px, d.py] = ball(d, d.ts); });
+    if (to === 1) {
+      // the name is wider than the bio its droplets come from: the outermost letters choose first, each taking the droplets
+      // nearest to it, so M and K fill along with the rest instead of last, from a stream crossing the page
+      const free = order.slice(), byFar = tgtP.map((p, j) => j).sort((a, b) => Math.abs(tgtP[b].x - cx) - Math.abs(tgtP[a].x - cx));
+      for (const j of byFar) for (let k = 0; k < room[j] && free.length; k++) {
+        let bd = 1e18, bi = 0;
+        for (let i = 0; i < free.length; i++) { const q = d2(free[i], j); if (q < bd) { bd = q; bi = i; } }
+        free[bi].tg = j; free.splice(bi, 1);
+      }
+    } else order.forEach(d => {
       let bd = 1e18, bj = 0;
       for (let j = 0; j < NT; j++) if (room[j] > 0) { const q = d2(d, j); if (q < bd) { bd = q; bj = j; } }
       room[bj]--; d.tg = bj;
@@ -540,7 +561,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     }
     order.forEach((d, i) => {
       const T = tgtP[d.tg], dist = Math.sqrt(d2(d, d.tg));
-      d.ta = d.ts + 0.28 + 0.42 * Math.min(1, dist / 600) + 0.06 * hash(i + 0.37);
+      d.ta = d.ts + 0.28 + (to === 1 ? 0.22 : 0.42) * Math.min(1, dist / 600) + 0.06 * hash(i + 0.37);
       d.rt = Math.min(T.R * Math.sqrt(1 / T.cap) * 1.05, T.sd + (to === 1 ? 1 : 0.9));
       T.arr.push(d.ta);
     });
@@ -651,10 +672,27 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     float A = (big ? 2.4 : 0.5) * B;
     vec2 bob = A * vec2(0.4 * sin(uT * (0.7 + 0.6*h1) + 6.283*h2 + 1.7), sin(uT * (0.8 + 0.5*h2) + 6.283*h1));
     bob.x += b.w * B;
-    // touch: the letter swells as a whole (scales about its centre). A just-filled letter gives one small wobble.
+    // touch (b.z: 0 rest, 1 touched): a small letter swells as a whole (scales about its centre); a name letter turns to
+    // ferrofluid instead (below). A just-filled letter gives one small wobble.
     float ts = uTau - a.y;
     float pulse = ts > 0.0 && ts < 1.5 ? (big ? 0.03 : 0.05) * exp(-7.0 * ts) * sin(26.0 * ts) : 0.0;
-    float S = 1.0 + (big ? 0.05 : 0.07) * b.z + pulse;      // b.z: how swollen (0 rest, 1 touched)
+    float S = 1.0 + (big ? 0.0 : 0.07 * b.z) + pulse;
+    float tch = max(b.z, 0.0) * B;
+    // ferrofluid: the touched name letter throws spikes toward the cursor. Each pixel takes the ink from further out along
+    // the line from the cursor, by a length that peaks on a fan of spokes around the cursor, so the near edges stretch into
+    // pointed fingers that reach for it and stop just short of it
+    float reach = 0.0; vec2 away = vec2(0.0);
+    if (big && tch > 0.002) {
+      vec2 dm = c - uMouse.xy; float dist = length(dm);
+      float Rm = uNameW * 4.5, fall = exp(-dist * dist / (Rm * Rm));
+      if (fall > 0.01) {
+        float N = 34.0, th = atan(dm.y, dm.x) * N / 6.2831853 + 0.25 * sin(uT * 0.8);
+        float spoke = floor(th + 0.5), u = th - spoke;
+        float fan = pow(max(cos(u * 3.14159265), 0.0), 4.0) * (0.55 + 0.45 * hash1(spoke + 31.0 * fl));
+        reach = uNameW * 1.6 * tch * fall * fan * ss(uNameW * 0.4, uNameW * 1.6, dist);
+        away = dm / max(dist, 1e-3);
+      }
+    }
     vec2 p = c - bob;
     p = a.zw + (p - a.zw) / S;
     vec2 uv = (p - uOrigin) / uSize;
@@ -671,12 +709,18 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     float shut = texture(uHole, uv)[ch];
     float grow = max(alive, 0.0) * (1.0 - shut) + min(alive, 0.0);
     float liveC = restC + grow, liveH = restH + grow;
+    if (reach > 0.05) {
+      vec2 uvs = (p + away * reach - uOrigin) / uSize;
+      float fC = texture(uSdf, uvs)[ch] * S;
+      // the spikes are low and only change the surface out on the paper, so the strokes they leave from stay smooth
+      float outW = 1.0 - ss(-1.0, 2.0, liveC);
+      liveC = max(liveC, fC); liveH = mix(liveH, max(liveH, min(fC, liveH + 2.0)), outW);
+    }
     // while filling or draining, the letter is its exact outline clipped to the liquid its patches hold
     float lim = max(sD, -60.0) + 100.0 * B;
     float dC = min(liveC, lim), dH = min(liveH, lim);
-    float tch = max(b.z, 0.0) * B;
     float dist = length(c - uMouse.xy);
-    rip.x = tch * (big ? 0.9 : 0.25) * sin(dist * (big ? 0.22 : 0.6) - uT * 7.0) * exp(-dist / (big ? 45.0 : 10.0));
+    rip.x = tch * (big ? 0.35 : 0.25) * sin(dist * (big ? 0.22 : 0.6) - uT * 7.0) * exp(-dist / (big ? 45.0 : 10.0));
     return vec4(dC, dH, b.y * (1.0 + 0.6 * tch), fl);
   }
   // all liquid on the page: x coverage surface, y height surface, z size, w letter id
@@ -848,7 +892,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
       if (sw[g.li] < 0.02 || g.state !== to) continue;
       const size = g.state === 1 ? L.fs : L.bfs;
       const line = L.glyphs.filter(h => h.state === g.state && h.line === g.line).sort((a, b) => a.x - b.x);
-      const i = line.indexOf(g), grow = swellFrac(g) * sw[g.li] * g.w * 0.5;
+      const i = line.indexOf(g), grow = (g.state === 1 ? L.fs * 0.035 : swellFrac(g) * g.w * 0.5) * sw[g.li];   // name: how far its thorns reach
       let edge = grow;
       for (let j = i + 1; j < line.length && edge > 0; j++) {
         const gap = Math.max(0, line[j].x - (line[j - 1].x + line[j - 1].w) + size * 0.03);
@@ -906,12 +950,21 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     gl.uniform1f(U.uBusy, act ? 1 : 0);
     gl.uniform1f(U.uKF, kF); gl.uniform1f(U.uFreeSz, freeSz); gl.uniform1f(U.uFreeR, freeR); gl.uniform4fv(U.uKS, kS);
     gl.uniform4f(U.uBig, big ? big.x : 0, big ? big.y : 0, act ? bigR(tau) : 0, 0);
-    gl.uniform3f(U.uMouse, mouse.tx, mouse.ty, mouse.ts);
+    gl.uniform3f(U.uMouse, mouse.x, mouse.y, mouse.ts);
     gl.uniform2f(U.uView, W, H);
     gl.uniform1f(U.uNameW, L.fs * 0.06);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
+  // at rest the letters only breathe slowly, so the page draws at 30 fps; touch and transitions run at full rate
+  let lastDraw = 0;
+  function calm() {
+    if (busy || dbgT !== null || touched()) return false;
+    for (const g of L.glyphs) { const i = g.li; if (Math.abs(sw[i]) + Math.abs(swv[i]) + Math.abs(off[i]) + Math.abs(offv[i]) > 2e-3) return false; }
+    return true;
+  }
   function frame(now) {
+    if (now - lastDraw < 31 && calm()) { requestAnimationFrame(frame); return; }
+    lastDraw = now;
     if (t0 === null) t0 = now;
     const dt = Math.min(0.05, (now - (last || now)) / 1000); last = now;
     if (dbgT !== null) { tau = dbgT; now = 20000 + dbgT * 1000; }
@@ -923,9 +976,13 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     if (act) { splat(Math.max(0, tau)); fieldDirty = true; }
     else if (fieldDirty && !noFX) { splat(null); fieldDirty = false; }
     render(reduced ? 0 : now, act);
-    if (busy && tau > endT) { busy = false; linkEls.forEach(el => el.classList.toggle('on', to === 2)); }
+    if (busy && tau > endT) { busy = false; linkEls.forEach(el => el.classList.toggle('on', to === 2)); if (!warmed && dbgT === null) (window.requestIdleCallback || setTimeout)(warm, { timeout: 1500 }); }
     if (!reduced || busy || dbgT !== null) requestAnimationFrame(frame); else running = false;
   }
+  // the first plan of each kind is several times slower (the engine has not compiled it yet), which showed as a stutter on
+  // the first click: plan both transitions once while idle, then put the page back at rest
+  let warmed = false;
+  function warm() { if (warmed || busy) return; warmed = true; const k = to; plan(1, 2, null); plan(2, 1, null); plan(k, k); }
   let lastOrigin = null;
   function go(f, t, origin) {
     from = f; to = t; t0 = null; tau = 0; busy = true; lastOrigin = origin || null;
