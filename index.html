@@ -29,7 +29,7 @@
   :root { --bg: #eff1f5; --ink: #0d0d0d; }
   html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink); overflow: hidden; }
   body { -webkit-tap-highlight-color: transparent; }
-  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; cursor: pointer; }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; cursor: pointer; touch-action: none; }
   .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
   .lk { position: fixed; display: none; color: transparent; text-decoration: none; cursor: pointer; }
   .lk.on { display: block; }
@@ -235,7 +235,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     for (const [k, val] of [[gl.TEXTURE_MIN_FILTER, filter], [gl.TEXTURE_MAG_FILTER, filter], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, val);
     return t;
   }
-  const sdfTex = mkTex(gl.LINEAR), softTex = mkTex(gl.LINEAR), idTex = mkTex(gl.NEAREST), letTex = mkTex(gl.NEAREST), holeTex = mkTex(gl.LINEAR);
+  const sdfTex = mkTex(gl.LINEAR), softTex = mkTex(gl.LINEAR), idTex = mkTex(gl.NEAREST), letTex = mkTex(gl.NEAREST), holeTex = mkTex(gl.LINEAR), disTex = mkTex(gl.LINEAR), coreTex = mkTex(gl.LINEAR);
   function upload(unit, tex, w, h, data) {
     gl.activeTexture(gl.TEXTURE0 + unit);
     gl.bindTexture(gl.TEXTURE_2D, tex);
@@ -288,6 +288,106 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
       }
       g.pts = chosen.map((k, j) => ({ x: px[k], y: py[k], R: R[j] + (big ? 2.5 : 0.7), sd: sd[k], g }));
     }
+  }
+
+  // a coarse copy (one sample per CSS px) of each name letter's own sharp distance field, for the creature's geometry in JS
+  function nameCrops(sharp, w, h, sc, c) {
+    const [bx, by] = L.box;
+    for (const g of L.glyphs) if (g.state === 1 && g.c === c) {
+      const x0 = Math.floor(g.x - L.fs * 0.25), y0 = Math.floor(g.y - L.fs * 1.0);
+      const cw = Math.ceil(g.w + L.fs * 0.5), ch = Math.ceil(L.fs * 1.3), d = new Float32Array(cw * ch);
+      for (let yy = 0; yy < ch; yy++) for (let xx = 0; xx < cw; xx++) {
+        const fx = (x0 + xx - bx) * sc - 0.5, fy = (y0 + yy - by) * sc - 0.5;
+        const X = Math.max(0, Math.min(w - 2, Math.floor(fx))), Y = Math.max(0, Math.min(h - 2, Math.floor(fy))), u = Math.min(1, Math.max(0, fx - X)), v = Math.min(1, Math.max(0, fy - Y));
+        const i = (Y * w + X) * 4 + c;
+        d[yy * cw + xx] = (sharp[i] * (1 - u) + sharp[i + 4] * u) * (1 - v) + (sharp[i + w * 4] * (1 - u) + sharp[i + w * 4 + 4] * u) * v;
+      }
+      g.sdf = { x0, y0, st: 1, w: cw, h: ch, d };
+    }
+  }
+  // each name letter's local stroke half-width (how thin a stroke may be eaten): the largest distance within reach
+  // (a max filter), then the smallest of those over the ink within reach (a min filter), so a hairline meeting a thick
+  // stem keeps its own width rather than the stem's. Defined a little way out past the edge too, so the edge reads it whole
+  function thickness(g) {
+    const q = g.sdf, W = q.w, H = q.h, n = W * H, a = new Float32Array(n);
+    let mx = 0, area = 0;
+    for (let i = 0; i < n; i++) { a[i] = Math.max(0, q.d[i]); mx = Math.max(mx, a[i]); if (q.d[i] > 0) area++; }
+    g.inkA = area * q.st * q.st;
+    const r = Math.max(1, Math.ceil(mx)), b = new Float32Array(n), dq = new Int32Array(Math.max(W, H));
+    // a sliding window max (or min) of radius r along each row, then each column, with a monotonic queue: O(n)
+    const slide = (src, dst, isMax) => {
+      for (const [cnt, len, step, lineStep] of [[H, W, 1, W], [W, H, W, 1]]) {
+        for (let L0 = 0; L0 < cnt; L0++) {
+          const o = L0 * lineStep; let h = 0, tl = 0;
+          for (let x = 0; x < len + r; x++) {
+            if (x < len) { const v = src[o + x * step]; while (tl > h && (isMax ? src[o + dq[tl - 1] * step] <= v : src[o + dq[tl - 1] * step] >= v)) tl--; dq[tl++] = x; }
+            const c = x - r; if (c < 0) continue;
+            while (dq[h] < c - r) h++;
+            b[o + c * step] = src[o + dq[h] * step];
+          }
+          for (let x = 0; x < len; x++) dst[o + x * step] = b[o + x * step];
+        }
+        src = dst;
+      }
+    };
+    const M = new Float32Array(n), t = new Float32Array(n);
+    slide(a, M, true);
+    for (let i = 0; i < n; i++) M[i] = q.d[i] > 0 ? M[i] : 1e9;   // the min runs over the ink only
+    slide(M, t, false);
+    for (let i = 0; i < n; i++) t[i] = t[i] > 1e8 ? 0 : t[i];
+    // smoothed, so the thinning has no steps where one stroke's width hands over to another's
+    const br = Math.max(1, Math.round(r / 2.5)), tb = new Float32Array(Math.max(W, H));
+    for (let it = 0; it < 2; it++) {
+      for (let y = 0; y < H; y++) { let sm = 0; const o = y * W; for (let x = -br; x <= br; x++) sm += t[o + Math.min(W - 1, Math.max(0, x))]; for (let x = 0; x < W; x++) { tb[x] = sm / (2 * br + 1); sm += t[o + Math.min(W - 1, x + br + 1)] - t[o + Math.max(0, x - br)]; } for (let x = 0; x < W; x++) t[o + x] = tb[x]; }
+      for (let x = 0; x < W; x++) { let sm = 0; for (let y = -br; y <= br; y++) sm += t[Math.min(H - 1, Math.max(0, y)) * W + x]; for (let y = 0; y < H; y++) { tb[y] = sm / (2 * br + 1); sm += t[Math.min(H - 1, y + br + 1) * W + x] - t[Math.max(0, y - br) * W + x]; } for (let y = 0; y < H; y++) t[y * W + x] = tb[y]; }
+    }
+    g.thk = t;
+  }
+
+  // ---------- the dissolve: where each name letter is eaten first ----------
+  // bilinear lookup in a per-letter crop array (CSS px)
+  function cropQ(q, a, x, y) {
+    const fx = (x - q.x0) / q.st, fy = (y - q.y0) / q.st, X = Math.floor(fx), Y = Math.floor(fy);
+    if (X < 0 || Y < 0 || X >= q.w - 1 || Y >= q.h - 1) return 0;
+    const u = fx - X, v = fy - Y, i = Y * q.w + X;
+    return (a[i] * (1 - u) + a[i + 1] * u) * (1 - v) + (a[i + q.w] * (1 - u) + a[i + q.w + 1] * u) * v;
+  }
+  // value noise on an integer hash (the same on every machine), quintic, in -0.5..0.5
+  const ih = (i, j) => { let h = (Math.imul(i, 374761393) + Math.imul(j, 668265263)) | 0; h = Math.imul(h ^ (h >>> 13), 1274126177); h ^= h >>> 16; return (h >>> 0) / 4294967296; };
+  const q5 = t => t * t * t * (t * (t * 6 - 15) + 10);
+  function vn(x, y) {
+    const i = Math.floor(x), j = Math.floor(y), u = q5(x - i), v = q5(y - j);
+    const a = ih(i, j), b = ih(i + 1, j), c = ih(i, j + 1), d = ih(i + 1, j + 1);
+    return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v - 0.5;
+  }
+  // the texture the shader reads the eat order from: one texel per CSS px over the page box
+  const DIS = { w: 1, h: 1, buf: null, core: null };
+  // at load, per name letter: a texel window round its ink, the letter's distance there, and its own eat-profile noise
+  // (low frequency for the bite's shape, a little high frequency for an eaten, organic edge)
+  function disPrep(g) {
+    const q = g.sdf, [bx, by] = L.box, U = L.fs * 0.06, m = Math.ceil(1.6 * U) + 4;
+    let ix0 = 1e9, iy0 = 1e9, ix1 = -1e9, iy1 = -1e9;
+    for (let yy = 0; yy < q.h; yy++) for (let xx = 0; xx < q.w; xx++) if (q.d[yy * q.w + xx] > 0) { ix0 = Math.min(ix0, q.x0 + xx); iy0 = Math.min(iy0, q.y0 + yy); ix1 = Math.max(ix1, q.x0 + xx); iy1 = Math.max(iy1, q.y0 + yy); }
+    if (ix1 < ix0) { g.dz = null; return; }
+    const X0 = Math.max(1, Math.floor(ix0 - bx - m)), Y0 = Math.max(1, Math.floor(iy0 - by - m));
+    const X1 = Math.min(DIS.w - 1, Math.ceil(ix1 - bx + m)), Y1 = Math.min(DIS.h - 1, Math.ceil(iy1 - by + m));
+    const w = X1 - X0, h = Y1 - Y0, n = w * h, sd = new Float32Array(n), nz = new Float32Array(n), core = new Float32Array(n);
+    thickness(g);
+    const sL = 1 / (CFG.sLo * U), sH = 1 / (CFG.sHi * U), o = g.li * 17.31;
+    let area = 0;
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const k = y * w + x, cx = bx + X0 + x + 0.5, cy = by + Y0 + y + 0.5;
+      sd[k] = sdfQ(g, cx, cy);
+      if (sd[k] > -0.5) area += Math.min(1, sd[k] + 0.5);
+      nz[k] = CFG.nLo * U * (vn(cx * sL + o, cy * sL) + 0.5 * vn(cx * sL * 2.03 + 3.1 - o, cy * sL * 2.03 - 7.7)) + CFG.nHi * U * vn(cx * sH - o, cy * sH + 1.3);
+      // how deep the front may eat in from a stroke's edge: it leaves a thread down the middle (and hairlines whole), so
+      // the letter keeps its skeleton. The thread's edge is a little wavy
+      const hw = cropQ(g.sdf, g.thk, cx, cy);
+      core[k] = CFG.keep <= 0 ? hw + 4 * U : Math.max(0, Math.min((1 - CFG.keep) * hw, hw - CFG.keepMin * U)) + 0.06 * U * vn(cx * sH * 1.7 + 9.1, cy * sH * 1.7 - o);
+    }
+    g.dz = { X0, Y0, w, h, sd, nz, core, area };
+    // the thread is the same for every touch: its depth goes in the shader's second dissolve texture now
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const k = y * w + x; if (sd[k] > -60) DIS.core[((Y0 + y) * DIS.w + X0 + x) * 4 + g.c] = core[k]; }
   }
 
   function build() {
@@ -346,6 +446,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
         holes[i * 4 + c] = a >= 128 ? 0 : Math.max(enclosed[i], shut);
       }
       for (let k = 0; k < (big ? 3 : 2); k++) boxBlur(soft, w, h, c, Math.round((big ? 6 : 1.2) * sc));
+      if (big) nameCrops(sharp, w, h, sc, c);
 
       // which letter owns each pixel of this channel: nearest letter of the channel on the nearest line
       const gs = L.glyphs.filter(g => g.c === c);
@@ -366,6 +467,17 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
       }
     }
     samplePts(sharp, ids, w, h, sc);
+    // a name letter's crop keeps only its own ink (the channel also holds the letter two along)
+    for (const g of L.glyphs) if (g.sdf) { const q = g.sdf; for (let yy = 0; yy < q.h; yy++) for (let xx = 0; xx < q.w; xx++) {
+      const X = Math.min(w - 1, Math.max(0, Math.round((q.x0 + xx - bx) * sc))), Y = Math.min(h - 1, Math.max(0, Math.round((q.y0 + yy - by) * sc)));
+      if (ids[(Y * w + X) * 4 + g.c] !== g.li + 1) q.d[yy * q.w + xx] = -80; } }
+    // the dissolve's eat order, one CSS px per texel: x/y = name channels 0/1, z/w = their slopes (filled per touch)
+    DIS.w = Math.max(1, Math.ceil(bw)); DIS.h = Math.max(1, Math.ceil(bh)); DIS.buf = new Float32Array(DIS.w * DIS.h * 4);
+    for (let i = 0; i < DIS.buf.length; i += 4) { DIS.buf[i] = DIS.buf[i + 1] = 1e3; DIS.buf[i + 2] = DIS.buf[i + 3] = 1; }
+    upload(7, disTex, DIS.w, DIS.h, DIS.buf);
+    DIS.core = new Float32Array(DIS.w * DIS.h * 4);
+    for (const g of L.glyphs) if (g.sdf) disPrep(g);
+    upload(8, coreTex, DIS.w, DIS.h, DIS.core);
     upload(0, sdfTex, w, h, sharp);
     upload(1, softTex, w, h, soft);
     upload(2, idTex, w, h, ids);
@@ -380,6 +492,9 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
   //   field 1, channel 0: free droplets in flight
   let fw = 1, fh = 1, fieldDirty = true;
   const fTex0 = mkTex(gl.LINEAR), fTex1 = mkTex(gl.LINEAR), fbo = gl.createFramebuffer();
+  // the touch particles have their own, finer field (two texels per CSS px), so small beads stay crisp
+  let pw = 1, ph = 1;
+  const fTexP = mkTex(gl.LINEAR), pfbo = gl.createFramebuffer();
   function allocField() {
     const [, , bw, bh] = L.box, fsc = Math.min(1.5, Math.max(1, dpr));
     fw = Math.max(1, Math.min(2048, Math.round(bw * fsc))); fh = Math.max(1, Math.min(2048, Math.round(bh * fsc)));
@@ -392,6 +507,14 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, fTex0, 0);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, fTex1, 0);
     gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
+    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) fxBroken = true;
+    const mx = Math.min(4096, gl.getParameter(gl.MAX_TEXTURE_SIZE));
+    pw = Math.max(1, Math.min(mx, Math.round(bw * 2))); ph = Math.max(1, Math.min(mx, Math.round(bh * 2)));
+    gl.activeTexture(gl.TEXTURE9); gl.bindTexture(gl.TEXTURE_2D, fTexP);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R16F, pw, ph, 0, gl.RED, gl.HALF_FLOAT, null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, pfbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, fTexP, 0);
+    gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
     if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) fxBroken = true;
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     fieldDirty = true;
@@ -625,13 +748,26 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
   const fs = `#version 300 es
   precision highp float;
   out vec4 o;
-  uniform sampler2D uSdf, uSoft, uId, uLet, uHole, uF0, uF1;
+  uniform sampler2D uSdf, uSoft, uId, uLet, uHole, uF0, uF1, uFP;
   uniform vec2 uOrigin, uSize;
   uniform float uDpr, uHpx, uT, uTau, uBusy, uKF, uFreeSz, uFreeR, uNameW;
   uniform vec4 uKS, uBig;
   uniform vec3 uMouse;
   uniform vec2 uView;
-  float gDrop = 0.0, gRip = 0.0;
+  // dissolving (up to 6 letters): uDis = each name letter's eat order (x/y: name channels 0/1) and its slope (z/w);
+  // uCore = how deep the front may eat in from a stroke's edge (x/y);
+  // uDr = (front - the letter's offset, rounding, lip offset, letter id + 1), uDr2 = (lip height, lip width, -, -).
+  // Touch particles: splatted into uFP, softness uKP, merging uKPm; uPartSz/uPartR their material and dome
+  uniform sampler2D uDis, uCore;
+  uniform vec4 uDr[6], uDr2[6];
+  uniform float uPart, uKP, uKPm, uPartSz, uPartR;
+  // the creature: per node uEel = (xy, bead radius, depth: -1 under the letters' ink .. +1 over), uEel2 = (arc length
+  // from the head, coil radius, bead slot phase, twist phase); per strand uTube = (phase offset + 8 id, front on the axis,
+  // -, radius factor); uTg = globals (see tangleStep)
+  uniform vec4 uEel[32], uEel2[32], uTube[6], uTg[6], uDBox;
+  uniform int uNE;
+  uniform float uRb, uKE;
+  float gDrop = 0.0, gRip = 0.0, gPart = 0.0;
   const vec3 BG = vec3(0.937, 0.945, 0.961);
   const float PI = 3.14159265;
   float hash1(float n){ return fract(sin(n * 127.1 + 311.7) * 43758.5453); }
@@ -642,6 +778,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
   }
   float ss(float a, float b, float x){ float t = clamp((x - a) / (b - a), 0.0, 1.0); return t*t*t*(t*(t*6.0 - 15.0) + 10.0); }
   float smax(float a, float b, float k){ float h = clamp(0.5 + 0.5*(a - b)/k, 0.0, 1.0); return mix(b, a, h) + k*h*(1.0 - h); }
+  float sminC(float a, float b, float k){ float h = max(k - abs(a - b), 0.0) / k; return min(a, b) - h * h * h * k * (1.0 / 6.0); }
   // splatted field -> signed distance (log of a sum of exp(distance / k) is a smooth union)
   float fieldD(float v, float k){ return v > 1e-6 ? k * (log(v) + 3.0) : -1e3; }
   // the splatted fields are read with a cubic B-spline (4 bilinear taps): smooth normals, no texel facets
@@ -672,27 +809,12 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     float A = (big ? 2.4 : 0.5) * B;
     vec2 bob = A * vec2(0.4 * sin(uT * (0.7 + 0.6*h1) + 6.283*h2 + 1.7), sin(uT * (0.8 + 0.5*h2) + 6.283*h1));
     bob.x += b.w * B;
-    // touch (b.z: 0 rest, 1 touched): a small letter swells as a whole (scales about its centre); a name letter turns to
-    // ferrofluid instead (below). A just-filled letter gives one small wobble.
+    // touch (b.z: 0 rest, 1 touched): a small letter swells as a whole (scales about its centre); a name letter drains
+    // into the creature instead (below). A just-filled letter gives one small wobble.
     float ts = uTau - a.y;
     float pulse = ts > 0.0 && ts < 1.5 ? (big ? 0.03 : 0.05) * exp(-7.0 * ts) * sin(26.0 * ts) : 0.0;
     float S = 1.0 + (big ? 0.0 : 0.07 * b.z) + pulse;
     float tch = max(b.z, 0.0) * B;
-    // ferrofluid: the touched name letter throws spikes toward the cursor. Each pixel takes the ink from further out along
-    // the line from the cursor, by a length that peaks on a fan of spokes around the cursor, so the near edges stretch into
-    // pointed fingers that reach for it and stop just short of it
-    float reach = 0.0; vec2 away = vec2(0.0);
-    if (big && tch > 0.002) {
-      vec2 dm = c - uMouse.xy; float dist = length(dm);
-      float Rm = uNameW * 4.5, fall = exp(-dist * dist / (Rm * Rm));
-      if (fall > 0.01) {
-        float N = 34.0, th = atan(dm.y, dm.x) * N / 6.2831853 + 0.25 * sin(uT * 0.8);
-        float spoke = floor(th + 0.5), u = th - spoke;
-        float fan = pow(max(cos(u * 3.14159265), 0.0), 4.0) * (0.55 + 0.45 * hash1(spoke + 31.0 * fl));
-        reach = uNameW * 1.6 * tch * fall * fan * ss(uNameW * 0.4, uNameW * 1.6, dist);
-        away = dm / max(dist, 1e-3);
-      }
-    }
     vec2 p = c - bob;
     p = a.zw + (p - a.zw) / S;
     vec2 uv = (p - uOrigin) / uSize;
@@ -702,6 +824,23 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     float sh = texture(uSdf, uv)[ch] * S, so = texture(uSoft, uv)[ch] * S;
     float restC = sh;   // the font's own outline: no rounding that would fill the gaps inside M, h, n...
     float restH = big ? so : sh;
+    // dissolving: a front spreading from where the letter was touched eats the ink along a smooth noise threshold. The
+    // eaten edge is the letter's own wet edge (the same rounded bead), rounded where it meets a stroke's edge, with a
+    // low wet lip riding it while it moves
+    if (big) for (int k = 0; k < 6; k++) {
+      vec4 d0 = uDr[k];
+      if (abs(d0.w - fl - 1.0) > 0.5) continue;
+      vec4 ev = tex3(uDis, uv);
+      float fr = ((ch == 0 ? ev.x : ev.y) - d0.x) / max(ch == 0 ? ev.z : ev.w, 0.35);   // ahead of the front
+      float th = restC - (ch == 0 ? tex3(uCore, uv).x : tex3(uCore, uv).y);             // the thread down the stroke
+      float dis = smax(fr, th, d0.y);
+      dis *= 1.0 + 3.0 * ss(2.0, 10.0, -dis);   // deep in the bite it is simply paper: no trace of the order shows in the paper's shade
+      float edge = ss(0.0, 2.0, restC - dis);   // 1 where the front, not the font's outline, is the edge
+      restC = sminC(restC, dis, d0.y); restH = sminC(restH, dis, d0.y);
+      vec4 d1 = uDr2[k];
+      float lq = (dis - d0.z) / d1.y;
+      rip.x += d1.x * exp(-lq * lq) * edge;
+    }
     float swell = (big ? 0.9 : 0.18) * sin(uT * (0.55 + 0.6*h2) + 6.283*h1);
     float wob = (vnoise(c * (big ? 0.035 : 0.14) + vec2(7.31, 3.17)*fl + uT * vec2(0.21, -0.16)) - 0.5) * (big ? 3.0 : 0.4);
     float alive = (swell + wob) * B;
@@ -709,23 +848,16 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     float shut = texture(uHole, uv)[ch];
     float grow = max(alive, 0.0) * (1.0 - shut) + min(alive, 0.0);
     float liveC = restC + grow, liveH = restH + grow;
-    if (reach > 0.05) {
-      vec2 uvs = (p + away * reach - uOrigin) / uSize;
-      float fC = texture(uSdf, uvs)[ch] * S;
-      // the spikes are low and only change the surface out on the paper, so the strokes they leave from stay smooth
-      float outW = 1.0 - ss(-1.0, 2.0, liveC);
-      liveC = max(liveC, fC); liveH = mix(liveH, max(liveH, min(fC, liveH + 2.0)), outW);
-    }
     // while filling or draining, the letter is its exact outline clipped to the liquid its patches hold
     float lim = max(sD, -60.0) + 100.0 * B;
     float dC = min(liveC, lim), dH = min(liveH, lim);
     float dist = length(c - uMouse.xy);
-    rip.x = tch * (big ? 0.35 : 0.25) * sin(dist * (big ? 0.22 : 0.6) - uT * 7.0) * exp(-dist / (big ? 45.0 : 10.0));
-    return vec4(dC, dH, b.y * (1.0 + 0.6 * tch), fl);
+    if (!big) rip.x = tch * 0.25 * sin(dist * 0.6 - uT * 7.0) * exp(-dist / 10.0);
+    return vec4(dC, dH, b.y * (1.0 + (big ? 0.0 : 0.6) * tch), fl);
   }
   // all liquid on the page: x coverage surface, y height surface, z size, w letter id
   vec4 F(vec2 c){
-    gRip = 0.0; gDrop = 0.0;
+    gRip = 0.0; gDrop = 0.0; gPart = 0.0;
     vec2 uv = (c - uOrigin) / uSize;
     vec4 ids = texture(uId, uv);
     vec4 fill = uBusy > 0.5 ? tex3(uF0, uv) : vec4(0.0);
@@ -736,6 +868,17 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
       vec4 e = letterEl(ids[ch], ch, c, fill[ch], rp);
       if (e.x > best.x) { best = e; gRip = rp.x; }
       dh = smax(dh, e.y, 2.5);   // where kerning makes two letters overlap, their surfaces flow together instead of creasing
+    }
+    // touch particles: liquid beads streaming off a dissolving edge into the creature and back; they merge with each
+    // other and, a little, with the ink they leave or join
+    if (uPart > 0.5) {
+      float dp = fieldD(tex3(uFP, uv).x, uKP);
+      if (dp > -500.0) {
+        gPart = ss(-2.0, 2.0, dp - best.x);
+        best.x = smax(best.x, dp, uKPm); dh = smax(dh, dp, uKPm);
+        best.z = mix(best.z, uPartSz, gPart);
+        gRip *= 1.0 - gPart;
+      }
     }
     if (uBusy < 0.5) return vec4(best.x, dh, best.z, best.w);
     float v = tex3(uF1, uv).x;
@@ -750,14 +893,17 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     return vec4(dc, dh, mix(best.z, uFreeSz, gDrop), dd > best.x ? -1.0 : best.w);
   }
   // liquid profile: a flat top and a narrow curved rim (meniscus); free droplets are rounder
-  float hgt(float d, float sz, float drop){
+  float hgt(float d, float sz, float drop, float part){
     float w = 2.2 * sz + 0.3, Hm = 6.0 * sz;
     float h = Hm * (1.0 - exp(-max(d + 0.6, 0.0) / w));
     if (sz > 0.9) { float wr = uNameW * sz; h = wr * 0.8 * ss(-1.5, wr, d); }   // name: a rounded bead of ink across each stroke
     // free droplets: a round cap as wide as a droplet (flat at its centre, so it catches the softbox there)
     float u = 1.0 - clamp((d + 0.6) / uFreeR, 0.0, 1.0);
     float cap = 0.9 * uFreeR * sqrt(max(1.0 - u * u, 0.0));
-    return mix(h, cap, drop);
+    float hh = mix(h, cap, drop);
+    // touch particles: a dome as wide as a particle
+    if (part > 0.0) { float up = 1.0 - clamp((d + 0.6) / uPartR, 0.0, 1.0); hh = mix(hh, 0.9 * uPartR * sqrt(max(1.0 - up * up, 0.0)), part); }
+    return hh;
   }
   float sdBox(vec2 p, vec2 b){ vec2 q = abs(p) - b; return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0); }
   // studio around the page: dark ceiling, a large softbox upper left, a strip light on the right, the page itself at the horizon
@@ -770,21 +916,299 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     return mix(e, BG * 0.8, smoothstep(0.3, 0.02, r.z));
   }
 
+  // ---- the creature: a twisted column of liquid ribbons ----
+  float cro(vec2 a, vec2 b){ return a.x * b.y - a.y * b.x; }
+  // iq's uneven capsule: a tapered segment between two discs (negative inside)
+  float sdUC(vec2 p, vec2 pa, vec2 pb, float ra, float rb){
+    p -= pa; pb -= pa; float h = dot(pb, pb), b = ra - rb;
+    if (h <= b * b + 1e-3) return length(p - (ra > rb ? vec2(0.0) : pb)) - max(ra, rb);
+    vec2 q = vec2(dot(p, vec2(pb.y, -pb.x)), dot(p, pb)) / h;
+    q.x = abs(q.x);
+    vec2 cc = vec2(sqrt(h - b * b), b);
+    float k = cro(cc, q), m = dot(cc, q), n = dot(q, q);
+    if (k < 0.0) return sqrt(h * n) - ra;
+    if (k > cc.x) return sqrt(h * (n + 1.0 - 2.0 * q.y)) - rb;
+    return m - ra;
+  }
+  // the coil closes onto the axis along an ellipse at both ends (head nose Ln, tail nose LnT)
+  float ends(float x, float Ln, float LnT, float Lb){
+    float u = clamp(x / Ln, 0.0, 1.0), w = clamp((Lb - x) / LnT, 0.0, 1.0);
+    return sqrt(max(0.0, 1.0 - (1.0 - u) * (1.0 - u))) * sqrt(max(0.0, 1.0 - (1.0 - w) * (1.0 - w)));
+  }
+  // its shadow on the paper: the coil's envelope as a chain of tapered capsules, pushed away from the key light, softened
+  float flockShadow(vec2 c){
+    vec2 p = c - vec2(0.2, 0.34) * uRb;
+    float d = 1e3, Ln = uTg[1].w, LnT = uTg[4].x, Lb = uTg[2].w;
+    for (int i = 0; i < 31; i++) {
+      if (i >= uNE - 1) break;
+      vec4 A = uEel[i], B = uEel[i + 1];
+      float ra = 0.6 * uEel2[i].y * ends(uEel2[i].x, Ln, LnT, Lb) + A.z, rb = 0.6 * uEel2[i + 1].y * ends(uEel2[i + 1].x, Ln, LnT, Lb) + B.z;
+      d = sminC(d, sdUC(p, A.xy, B.xy, ra, rb), uKE);
+    }
+    return ss(-0.9 * uRb, 0.3 * uRb, -d);
+  }
+  // the axis frame: arc length s from the head, signed lateral offset l, tangent T, the node data there (q: arc, coil
+  // radius, slot phase, twist phase; K: bead radius) and its slope along s (qd, dK), and the depth against the letters.
+  // Each segment is bounded by the bisectors at its joints, so s and l run on smoothly round a bend; ahead of the head
+  // and behind the tail the axis runs straight on
+  bool axisAt(vec2 c, out float s, out float l, out vec2 T, out vec4 q, out vec4 qd, out float K, out float dK, out float z){
+    int n = uNE; float bl = 1e9; bool ok = false;
+    s = 0.0; l = 0.0; T = vec2(1.0, 0.0); q = vec4(0.0); qd = vec4(0.0, 0.0, 1.0, 0.0); K = 1.0; dK = 0.0; z = 1.0;
+    for (int i = 0; i < 31; i++) {
+      if (i >= n - 1) break;
+      vec2 a = uEel[i].xy, b = uEel[i + 1].xy;
+      vec2 ta = normalize(b - (i > 0 ? uEel[i - 1].xy : a) + vec2(1e-5, 0.0));
+      vec2 tb = normalize((i + 2 < n ? uEel[i + 2].xy : b) - a + vec2(1e-5, 0.0));
+      float da = dot(c - a, ta), db = dot(b - c, tb);
+      float t;
+      if (i == 0 && da < 0.0) t = da / max(length(b - a), 1e-3);
+      else if (i == n - 2 && db < 0.0 && da >= 0.0) t = 1.0 - db / max(length(b - a), 1e-3);
+      else if (da < 0.0 || db < 0.0) continue;
+      else t = da / (da + db);
+      vec2 tt = t < 0.0 ? ta : t > 1.0 ? tb : normalize(mix(ta, tb, t));
+      float ll = cro(tt, c - mix(a, b, t));
+      if (abs(ll) < abs(bl)) {
+        bl = ll; ok = true; T = tt; float tc = clamp(t, 0.0, 1.0);
+        vec4 qa = uEel2[i], qb = uEel2[i + 1], ea = uEel[i], eb = uEel[i + 1];
+        vec4 qm = i > 0 ? uEel2[i - 1] : qa, qp = i + 2 < n ? uEel2[i + 2] : qb;
+        float km = i > 0 ? uEel[i - 1].z : ea.z, kp = i + 2 < n ? uEel[i + 2].z : eb.z;
+        float sA = max(qb.x - qm.x, 1e-3), sB = max(qp.x - qa.x, 1e-3);
+        q = mix(qa, qb, t); s = q.x;
+        // slopes taken at the nodes and blended along the segment, so nothing steps where one segment meets the next
+        qd = mix((qb - qm) / sA, (qp - qa) / sB, tc);
+        K = mix(ea.z, eb.z, tc); dK = mix((eb.z - km) / sA, (kp - ea.z) / sB, tc);
+        z = mix(ea.w, eb.w, tc);
+      }
+    }
+    l = bl;
+    return ok;
+  }
+  vec3 V_(vec2 c){ vec2 toCam = (uView * 0.5 - c) / (1.6 * uView.x); return normalize(vec3(toCam.x, -toCam.y, 1.0)); }
+  // black chrome: the room as the creature sees it, a darker ceiling than the letters get, the same lights but
+  // hard-edged, filtered by w (how far the reflection turns across one device pixel) so a glint smaller than a pixel dims
+  // instead of sparkling; the page at the horizon with a hard edge (a crisp rim crescent)
+  vec3 envB(vec3 r, float g, float w){
+    vec3 e = vec3(0.004) + vec3(0.03) * smoothstep(-0.2, 0.9, dot(r.xy, vec2(-0.6, 0.8)));
+    vec2 kp = vec2(-0.3 + 0.05 * sin(uT * 0.23), 0.36 + 0.04 * sin(uT * 0.31)), kb = vec2(0.42, 0.25);
+    float wk = max(0.006, w);
+    e += vec3(6.0 * g) * (1.0 - smoothstep(-wk, wk, sdBox(r.xy - kp, kb) - 0.03)) * (kb.x * kb.y) / ((kb.x + wk) * (kb.y + wk));
+    vec2 sp = vec2(0.5 + 0.03 * sin(uT * 0.19 + 1.0), 0.02), sb = vec2(0.05, 0.4);
+    e += vec3(3.0 * g) * (1.0 - smoothstep(-wk, wk, sdBox(r.xy - sp, sb))) * (sb.x * sb.y) / ((sb.x + wk) * (sb.y + wk));
+    float wh = max(0.02, 0.5 * w);
+    return mix(e, BG * 0.55, smoothstep(0.24 + wh, 0.24 - wh, r.z));
+  }
+  // the creature at c: premultiplied colour (rgb) and coverage (a); D = union distance (positive inside); zb = its depth
+  // against the letters. Two or three bands of glossy black liquid twist round the axis as one column: each is a flattened
+  // tube lying on the coil (wide across the coil, thin through it), so face-on it shows a broad band and at the sides of
+  // the column a thin edge. The coil spins as a vortex and opens as a funnel toward the tail; a dark spine runs down the
+  // middle, seen through the gaps. Where the coil closes (the ends, a wall) the bands round up and fuse into one tight
+  // twist and a rounded cap. Every surface is analytic: a nearest point on each band's projected centre line, then the
+  // cross-section ellipse there gives the depth and the normal
+  // the bands close onto the axis exactly at their own ends (gXa, gXb), with a finite slope, so they meet in one cap
+  float gXa = 0.0, gXb = 1.0;
+  float endsB(float x, float Ln, float LnT){
+    return sin(1.5708 * clamp((x - gXa) / Ln, 0.0, 1.0)) * sin(1.5708 * clamp((gXb - x) / LnT, 0.0, 1.0));
+  }
+  vec4 bandC(float x, float s, float A, float dA, float th, float dth, float wb, float dwb, float Ln, float LnT, float Lb){
+    float Ax = max(A + dA * (x - s), 0.0) * endsB(x, Ln, LnT), t = th + dth * (x - s);
+    return vec4(wb + dwb * (x - s) + Ax * cos(t), Ax * sin(t), t, Ax);
+  }
+  #define BC(xx) bandC(xx, s, A, dA, th, dth, wb, dwb, Ln, LnT, Lb)
+  // one band at the pixel (s, l): d signed distance (positive outside), z its top's depth, n3 the normal in the axis frame
+  // (along, across, toward the eye), hs its half-width there, zc its centre line's depth, ph its twist angle
+  void band(float s, float l, float A, float dA, float th, float dth, float wb, float dwb, float Ln, float LnT, float Lb,
+            float xa, float xb, float w0, float dw, float tr, float K, vec3 Hk, float vph,
+            out float d, out float z, out vec3 n3, out float hs, out float zc, out float crest){
+    float x = s, e = 0.3 * K;
+    for (int it = 0; it < 2; it++) {
+      float fm = BC(x - e).x, f0 = BC(x).x, fp = BC(x + e).x;
+      float f1 = (fp - fm) / (2.0 * e), f2 = (fp - 2.0 * f0 + fm) / (e * e);
+      float g = (x - s) - (l - f0) * f1, H = 1.0 + f1 * f1 - (l - f0) * f2;
+      x -= clamp(g / max(H, 0.3), -K, K);
+    }
+    x = clamp(x, xa, xb);
+    vec4 cm = BC(x - e), c0 = BC(x), cp = BC(x + e);
+    vec3 Tn = normalize(vec3(2.0 * e, cp.x - cm.x, cp.y - cm.y));
+    vec2 t2 = normalize(Tn.xy), n2 = vec2(-t2.y, t2.x);
+    vec2 dv = vec2(s - x, l - c0.x);
+    float u = dot(dv, n2), al = dot(dv, t2);
+    float ee = endsB(x, Ln, LnT);
+    // a liquid column, not a rope: a slow varicose swell runs down each band toward the tail (none at the caps)
+    float vari = 1.0 + uTg[1].z * ss(0.3, 0.8, ee) * sin(6.2832 * x / (3.6 * K) - vph);
+    float w = max(w0 + dw * (x - s), 0.3) * vari, te = w * mix(1.0, tr, ss(0.25, 0.85, ee));   // round where the coil closes
+    vec3 R = vec3(0.0, cos(c0.z), sin(c0.z)); R = normalize(R - dot(R, Tn) * Tn);
+    vec3 W = cross(R, Tn);
+    float a = w * dot(W.xy, n2), b = te * dot(R.xy, n2), h = max(sqrt(a * a + b * b), 1e-3);
+    // past a band's end: a rounded cap (the cross-section shrinks as a dome)
+    float q = clamp(al / h, -1.0, 1.0), sq = sqrt(max(1.0 - q * q, 1e-4));
+    d = length(vec2(u, al)) - h;
+    float ps = atan(b, a), dl = acos(clamp(u / (h * sq), -1.0, 1.0));
+    float p1 = ps + dl, p2 = ps - dl;
+    float z1 = w * cos(p1) * W.z + te * sin(p1) * R.z, z2 = w * cos(p2) * W.z + te * sin(p2) * R.z;
+    float pp = z1 > z2 ? p1 : p2;
+    vec3 nc = normalize(cos(pp) / w * W + sin(pp) / te * R);
+    n3 = normalize(nc * sq + Tn * q);
+    z = c0.y + max(z1, z2) * sq; zc = c0.y; hs = h;
+    // the crest line: the one line along the band whose normal faces the key light best. It slides across the band as the
+    // band turns, and brightens and dies along it as the twist turns each stretch toward the light and away
+    float ca = dot(W, Hk) / w, cb = dot(R, Hk) / te, pc = atan(cb, ca);
+    vec3 nk = normalize(cos(pc) / w * W + sin(pc) / te * R);
+    float uk = (w * cos(pc) * dot(W.xy, n2) + te * sin(pc) * dot(R.xy, n2)) * sq;
+    float lw = 0.55 / uDpr + 0.04 * h;
+    float on = ss(0.0, 0.25, nk.z) * pow(max(dot(nk, Hk), 0.0), 24.0);
+    crest = on * exp(-(u - uk) * (u - uk) / (lw * lw)) * ss(0.0, 0.6, h * sq / lw - 1.0);
+  }
+  vec4 tangle(vec2 c, out float D, out float zb){
+    D = -1e3; zb = 1.0;
+    float s, l, z, K, dK; vec2 T; vec4 q, qd;
+    if (uNE < 2 || !axisAt(c, s, l, T, q, qd, K, dK, z)) return vec4(0.0);
+    zb = z;
+    vec4 g0 = uTg[0], g1 = uTg[1], g2 = uTg[2], g3 = uTg[3], g4 = uTg[4];
+    float Lb = max(g2.w, 1.0), Ln = max(g1.w, 1.0), LnT = max(g4.x, 1.0), Ko = g2.z, clk = g0.y;
+    float fl = g4.z;   // how far a flung droplet flies, x the open bead radius
+    if (abs(l) > 1.2 * g2.y + 2.0 * Ko + g3.y + fl * Ko || s < -2.0 * Ko || s > Lb + 2.0 * Ko) return vec4(0.0);
+    int nT = int(g0.x + 0.5);
+    float A = q.y, th0 = q.w, dA = qd.y, dth = qd.w;
+    // how far the coil is narrowed here (0 open .. 1 at a wall): narrowed, the bands fuse into one tight twist
+    float Aop = g2.y * (0.6 + 0.4 * clamp(s / Lb, 0.0, 1.0));
+    float tg = 1.0 - clamp((A - g2.x) / max(Aop - g2.x, 1e-3), 0.0, 1.0);
+    vec2 N = vec2(-T.y, T.x);
+    vec3 V = V_(c);
+    float aa = 0.6 / uDpr + 0.12;
+    // the key light (the softbox, upper left) as a half vector, in the axis frame (along, across, toward the eye)
+    vec3 Hw = normalize(normalize(vec3(-0.3, 0.36, 0.88)) + V);
+    vec2 Hp = vec2(Hw.x, -Hw.y);
+    vec3 Hk = vec3(dot(Hp, T), dot(Hp, N), Hw.z);
+    // precession: the column's centre snakes a little (linearised about s); never at the ends, not where it is cinched
+    float wph = 6.2832 / (0.6 * Lb);
+    float wb = g3.y * sin(wph * s - g3.z) * sin(PI * clamp(s / Lb, 0.0, 1.0)) * (1.0 - tg);
+    float dwb = g3.y * wph * cos(wph * s - g3.z) * sin(PI * clamp(s / Lb, 0.0, 1.0)) * (1.0 - tg);
+    // band size: g0.z x the bead radius across the coil, g1.x of that through it; a little fuller toward the tail
+    float fun = 0.8 + 0.3 * clamp(s / Lb, 0.0, 1.0);
+    float w0 = g0.z * K * fun, dw = g0.z * dK * fun, tr = g1.x;
+    float xa = 0.9 * w0, xb = Lb - 0.8 * w0;
+    gXa = xa; gXb = xb;
+    float dk[6], zk[6]; vec3 ck[6];
+    for (int k = 0; k < 6; k++) { dk[k] = 1e3; zk[k] = -1e3; ck[k] = vec3(0.0); }
+    for (int k = 0; k < 4; k++) {
+      if (k >= nT) break;
+      vec4 tu = uTube[k];
+      float id = floor(tu.x / 8.0), beta = tu.x - 8.0 * id - PI, s0 = tu.y;
+      float th = th0 + beta + g0.w + g3.x;
+      float d, zt, hs, zc, cr; vec3 n3;
+      band(s, l, A, dA, th, dth, wb, dwb, 0.6 * Ln, 0.6 * LnT, Lb, max(xa, s0), xb, w0, dw, tr, K, Hk, 6.2832 * 1.3 * clk + 2.1 * id, d, zt, n3, hs, zc, cr);
+      // the fastest band now and then flings a droplet off its outer edge: it leaves the front of the column on the
+      // tangent of the spin, flies out past the silhouette on a thinning neck, and is drawn back in
+      if (k == 0 && fl > 0.0) {
+        float Sl = 2.2 * Ko, Pd = 0.9, Tf = 0.45;
+        float rate = uTg[5].x * ss(5.0, 11.0, g3.w) * (1.0 - tg);
+        float j0 = floor(s / Sl);
+        for (int jj = -1; jj <= 1; jj++) {
+          float j = j0 + float(jj), hj = hash2(vec2(j, 3.1)), cyc = clk / Pd + hj, n = floor(cyc);
+          float v = fract(cyc) * Pd / Tf;
+          if (v >= 1.0 || hash2(vec2(j * 1.7 + 4.0, n)) > rate) continue;
+          float xj = (j + 0.25 + 0.5 * hash2(vec2(n, j + 9.0))) * Sl + 0.5 * Ko * v;
+          if (xj < 1.5 * Ln || xj > Lb - 1.2 * LnT) continue;
+          // the band's angle where it left (the spin turns th down at om rad/s), only from the near side
+          float t0 = th + dth * (xj - s) + g3.w * v * Tf;
+          if (sin(t0) < 0.5) continue;
+          float Ax = max(A + dA * (xj - s), 0.0) * endsB(xj, 0.6 * Ln, 0.6 * LnT), we = w0 + dw * (xj - s);
+          vec2 P0 = Ax * vec2(cos(t0), sin(t0)), vd = vec2(sin(t0), -cos(t0));
+          // out along the tangent until it stands clear of the column by fl x the bead radius, then back
+          float Lm = Ax + we * tr + fl * Ko;
+          float Dv = Lm * pow(sin(PI * v), 0.75);
+          vec2 P = P0 + Dv * vd;
+          float rd = 0.7 * K * (1.0 - 0.3 * sin(PI * v)) * ss(0.0, 0.08, v) * (1.0 - ss(0.9, 1.0, v));
+          vec2 pd = vec2(s - xj, l - wb - P.x);
+          float dd = length(pd) - rd;
+          // the neck back to where it left: it stretches thin and snaps as the droplet flies out; it comes back free
+          vec2 a2 = vec2(xj - 0.5 * Ko * v, wb + P0.x), b2 = vec2(xj, wb + P.x), pa = vec2(s, l) - a2, ba = b2 - a2;
+          float hh = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-4), 0.0, 1.0);
+          float rn = rd * mix(0.6, 0.25, hh) * (1.0 - ss(0.15, 0.32, v));
+          float dn = rn > 0.15 ? length(pa - ba * hh) - rn : 1e3;
+          float du = sminC(dd, dn, 0.5 * rd);
+          if (du < d) {
+            float zd = P.y + sqrt(max(rd * rd - dot(pd, pd), 0.0));
+            if (zd > zt || d > 0.0) {
+              vec3 nd = normalize(vec3(pd, sqrt(max(rd * rd - dot(pd, pd), 0.0)) + 0.15 * rd));
+              n3 = nd; zt = max(zt, zd); hs = rd; zc = P.y;
+              cr = pow(max(dot(nd, Hk), 0.0), 60.0) * ss(0.0, 0.5, rd * uDpr - 0.6);
+            }
+            d = sminC(d, du, 0.35 * K);
+          }
+        }
+      }
+      vec2 gp = n3.x * T + n3.y * N;
+      vec3 nn = normalize(vec3(gp.x, -gp.y, max(n3.z, 0.02)));
+      vec3 r = reflect(-V, nn);
+      float NdV = max(dot(nn, V), 0.0);
+      float wr = clamp(2.0 / (max(hs, 0.7) * uDpr) * (1.0 + dot(gp, gp) / max(n3.z * n3.z, 0.05)), 0.0, 2.0);
+      float fr = 0.2 + 0.8 * pow(1.0 - NdV, 5.0);
+      // depth: the far side of the coil loses most of its glints
+      float near_ = clamp(0.5 + 0.5 * zc / max(A, 0.5 * K), 0.0, 1.0);
+      ck[k] = vec3(0.003) * (1.0 - fr) + envB(r, 3.2, wr) * fr * mix(0.12, 1.0, near_) * g4.y + vec3(1.15) * cr * mix(0.25, 1.0, near_);
+      dk[k] = d; zk[k] = zt;
+    }
+    // the spine: a dark round core down the middle, swelling into the rounded cap at each end
+    {
+      int k = nT;
+      float ee = endsB(s, 0.6 * Ln, 0.6 * LnT);
+      float rc = mix(0.95 * w0, g1.y * A, ss(0.15, 0.7, ee));
+      float x = clamp(s, xa, xb);
+      vec2 dv = vec2(s - x, l - wb - dwb * (x - s));
+      float rr = length(dv), d = rr - rc, zt = sqrt(max(rc * rc - rr * rr, 0.0));
+      vec3 n3 = vec3(dv, max(zt, 0.0)) / max(rc, 1e-3);
+      vec2 gp = n3.x * T + n3.y * N;
+      vec3 nn = normalize(vec3(gp.x, -gp.y, max(n3.z, 0.02)));
+      vec3 r = reflect(-V, nn);
+      float NdV = max(dot(nn, V), 0.0);
+      float wr = clamp(2.0 / (max(rc, 0.7) * uDpr) * (1.0 + dot(gp, gp) / max(n3.z * n3.z, 0.05)), 0.0, 2.0);
+      float fr = 0.2 + 0.8 * pow(1.0 - NdV, 5.0);
+      ck[k] = vec3(0.002) * (1.0 - fr) + envB(r, 3.2, wr) * fr * 0.35;
+      dk[k] = d; zk[k] = zt;
+    }
+    // over and under: paint from the deepest up. Where a band passes over another well in front of it, a dark hairline
+    // and a short contact shadow part them; where they meet at nearly one depth (the ends, a wall) they fuse
+    vec3 acc = vec3(0.0); float aT = 0.0, zA = -1e3;
+    float done[6]; for (int k = 0; k < 6; k++) done[k] = 0.0;
+    vec3 gapC = BG * 0.2;
+    for (int j = 0; j < 6; j++) {
+      if (j > nT) break;
+      int bi = -1; float bz = 1e9;
+      for (int k = 0; k < 6; k++) { if (k > nT) break; if (done[k] < 0.5 && zk[k] < bz) { bz = zk[k]; bi = k; } }
+      if (bi < 0) break;
+      done[bi] = 1.0;
+      float d = dk[bi];
+      if (d > 3.0) continue;
+      float cv = 1.0 - ss(-aa, aa, d);
+      float fuse = 1.0 - ss(0.3 * K, 1.1 * K, zk[bi] - zA);
+      float band_ = (1.0 - ss(0.25, 0.25 + 2.0 * aa, d)) * ss(-0.8 * aa, 0.2, d) * (1.0 - fuse);
+      acc *= 1.0 - 0.45 * (1.0 - ss(0.0, 1.4 * K, d)) * (1.0 - fuse);
+      acc = mix(acc, gapC * aT, 0.8 * uTg[5].y * band_);
+      acc = mix(acc, ck[bi], cv); aT = mix(aT, 1.0, cv);
+      if (cv > 0.5) zA = zk[bi];
+      D = max(D, -d);
+    }
+    return vec4(acc, aT) * g4.w;   // g4.w: fades it out when a click starts a transition
+  }
+
   void main(){
     vec2 c = vec2(gl_FragCoord.x, uHpx - gl_FragCoord.y) / uDpr;
     if (c.x < uOrigin.x || c.y < uOrigin.y || c.x > uOrigin.x + uSize.x || c.y > uOrigin.y + uSize.y) { o = vec4(BG, 1.0); return; }
     vec4 f = F(c);
-    if (f.x < -25.0) { o = vec4(BG, 1.0); return; }
-    float sz = f.z, drop = gDrop, rip0 = gRip;
+    bool inFlock = uNE > 1 && c.x > uDBox.x && c.y > uDBox.y && c.x < uDBox.z && c.y < uDBox.w;
+    if (f.x < -25.0 && !inFlock) { o = vec4(BG, 1.0); return; }
+    float sz = f.z, drop = gDrop, rip0 = gRip, part = gPart;
     float cov = smoothstep(-0.6, 0.6, f.x);
     // the ink sits on the page: a thin dark line where it meets the paper, nothing floating
     float out_ = max(-f.x, 0.0);
     vec3 col = BG * (1.0 - 0.2 * exp(-out_ / 1.1) - 0.05 * exp(-out_ / (6.0 * sz + 1.0)));
+    vec3 paper = col, inkL = col;
     if (cov > 0.0) {
       float e = mix(0.5, 0.8, sz);
-      float h0 = hgt(f.y, sz, drop) + rip0;
-      vec4 fx = F(c + vec2(e, 0.0)); float hx = hgt(fx.y, sz, drop) + gRip;
-      vec4 fy = F(c + vec2(0.0, e)); float hy = hgt(fy.y, sz, drop) + gRip;
+      float h0 = hgt(f.y, sz, drop, part) + rip0;
+      vec4 fx = F(c + vec2(e, 0.0)); float hx = hgt(fx.y, sz, drop, part) + gRip;
+      vec4 fy = F(c + vec2(0.0, e)); float hy = hgt(fy.y, sz, drop, part) + gRip;
       vec3 n = normalize(vec3(-(hx - h0) / e, (hy - h0) / e, 1.0));
       // camera above the middle of the screen, so the flat tops reflect a slightly different part of the room across the page
       vec2 toCam = (uView * 0.5 - c) / (1.6 * uView.x);
@@ -794,7 +1218,27 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
       float rimGain = mix(0.45, 1.0, ss(0.3, 0.6, sz));     // keep the small text dark enough to read
       // the big name gets brighter lights, so the softbox reads as a real highlight sliding along each rounded stroke
       vec3 ink = vec3(0.012) * (1.0 - fr) + env(r, mix(1.0, 3.2, ss(0.6, 0.95, sz))) * fr * rimGain;
+      inkL = ink;
       col = mix(col, ink, cov);
+    }
+    if (inFlock) {
+      // the creature lies on the page and passes under or over the strokes. Its shadow falls on the paper only
+      float shd = flockShadow(c) * uTg[4].w;
+      vec3 pS = paper * (1.0 - 0.11 * shd);
+      col = mix(pS, inkL, cov);
+      float D, zb; vec4 tc = tangle(c, D, zb);
+      if (D > -2.6) {
+        float under = 1.0 - ss(-0.35, 0.35, zb), aB = tc.a;
+        // where it crosses a stroke, a hairline of paper separates them, as in a knot diagram: around the creature where it
+        // lies over a stroke, around the stroke where the creature goes under it
+        float bandB = ss(-2.4, -1.5, D) * (1.0 - ss(-0.9, -0.2, D)) * uTg[4].w;
+        float bandL = ss(-2.4, -1.5, f.x) * (1.0 - ss(-0.9, -0.2, f.x));
+        vec3 gapC = BG * 0.93;
+        vec3 over = mix(col, gapC, 0.85 * cov * bandB) * (1.0 - aB) + tc.rgb;
+        // under: the stroke's edge shades the creature where it slides beneath it
+        vec3 und = mix(mix(pS * (1.0 - aB) + tc.rgb * (1.0 - 0.6 * exp(-out_ / 1.6)), gapC, 0.85 * aB * bandL), inkL, cov);
+        col = mix(over, und, under);
+      }
     }
     o = vec4(clamp(col, 0.0, 1.0), 1.0);
   }`;
@@ -804,11 +1248,11 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
   in vec4 aP;   // x, y, radius, channel (0..3 fill patches, 4 free droplet)
   in vec2 aS;   // tail of a stretched droplet
   uniform vec2 uOrigin, uSize, uFs;
-  uniform vec4 uKS; uniform float uKF;
+  uniform vec4 uKS; uniform float uKF, uKP;
   flat out vec4 vP; flat out vec2 vS; flat out float vK;
   void main(){
     int ch = int(aP.w + 0.5);
-    float k = ch > 3 ? uKF : uKS[ch];
+    float k = ch > 4 ? uKP : ch > 3 ? uKF : uKS[ch];
     vec2 mid = aP.xy - 0.5 * aS;
     gl_Position = vec4((mid - uOrigin) / uSize * 2.0 - 1.0, 0.0, 1.0);
     gl_PointSize = (2.0 * (aP.z + 5.0 * k) + length(aS)) * max(uFs.x, uFs.y) + 2.0;
@@ -828,7 +1272,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     float d = length(c - a - ba * h);
     float v = exp(min((r - d) / vK, 8.0) - 3.0) * smoothstep(r + 5.0 * vK, r + 3.0 * vK, d);
     int ch = int(vP.w + 0.5);
-    o0 = vec4(ch == 0 ? v : 0.0, ch == 1 ? v : 0.0, ch == 2 ? v : 0.0, ch == 3 ? v : 0.0);
+    o0 = vec4(ch == 0 || ch == 5 ? v : 0.0, ch == 1 ? v : 0.0, ch == 2 ? v : 0.0, ch == 3 ? v : 0.0);   // (5: touch particles, in their own field)
     o1 = vec4(ch == 4 ? v : 0.0, 0.0, 0.0, 0.0);
   }`;
 
@@ -861,14 +1305,18 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
   gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 24, 16);
   gl.bindVertexArray(null);
   const U = {}, SU = {};
-  ['uSdf','uSoft','uId','uLet','uHole','uF0','uF1','uOrigin','uSize','uDpr','uHpx','uT','uTau','uBusy','uKF','uFreeSz','uFreeR','uKS','uBig','uMouse','uView','uNameW'].forEach(k => U[k] = gl.getUniformLocation(prog, k));
-  ['uOrigin','uSize','uFs','uKS','uKF'].forEach(k => SU[k] = gl.getUniformLocation(sprog, k));
+  ['uSdf','uSoft','uId','uLet','uHole','uF0','uF1','uFP','uOrigin','uSize','uDpr','uHpx','uT','uTau','uBusy','uKF','uFreeSz','uFreeR','uKS','uBig','uMouse','uView','uNameW','uDis','uCore','uDr','uDr2','uPart','uKP','uKPm','uPartSz','uPartR','uEel','uEel2','uTube','uTg','uDBox','uNE','uRb','uKE'].forEach(k => U[k] = gl.getUniformLocation(prog, k));
+  ['uOrigin','uSize','uFs','uKS','uKF','uKP'].forEach(k => SU[k] = gl.getUniformLocation(sprog, k));
 
   // ---------- state: 0 = nothing, 1 = name, 2 = bio ----------
   let from = 0, to = 1, t0 = null, tau = 0, running = false, busy = false, last = 0, dbgT = DEBUG ? 0 : null;
   const mouse = { x: -1e4, y: -1e4, s: 0, tx: -1e4, ty: -1e4, ts: 0 };
   document.addEventListener('pointermove', e => { mouse.tx = e.clientX; mouse.ty = e.clientY; mouse.ts = 1; if (mouse.x < -1e3) { mouse.x = e.clientX; mouse.y = e.clientY; } });
   document.addEventListener('pointerleave', () => { mouse.ts = 0; });
+  // touch screens have no hover: a finger down (and dragging) is the pointer; lifting it lets go
+  document.addEventListener('pointerdown', e => { mouse.tx = e.clientX; mouse.ty = e.clientY; mouse.ts = 1; if (mouse.x < -1e3) { mouse.x = e.clientX; mouse.y = e.clientY; } });
+  const lift = e => { if (e.pointerType !== 'mouse') mouse.ts = 0; };
+  document.addEventListener('pointerup', lift); document.addEventListener('pointercancel', lift);
 
   const sw = new Float32Array(256), swv = new Float32Array(256), off = new Float32Array(256), offv = new Float32Array(256), push = new Float32Array(256);
   const row1 = new Float32Array(256 * 4);
@@ -883,6 +1331,1177 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     }
     return best;
   }
+  function sdfQ(g, x, y) {
+    const q = g.sdf; if (!q) return -80;
+    const fx = (x - q.x0) / q.st, fy = (y - q.y0) / q.st, X = Math.floor(fx), Y = Math.floor(fy);
+    if (X < 0 || Y < 0 || X >= q.w - 1 || Y >= q.h - 1) return -80;
+    const u = fx - X, v = fy - Y, i = Y * q.w + X, d = q.d;
+    return (d[i] * (1 - u) + d[i + 1] * u) * (1 - v) + (d[i + q.w] * (1 - u) + d[i + q.w + 1] * u) * v;
+  }
+  // ---------- the creature ----------
+  // Touching a name letter dissolves it: a front spreads from the point of contact along a smooth noise threshold and
+  // eats the ink with an organic, wet edge. The ink it eats leaves that edge as hundreds of small liquid beads, which
+  // swirl on one shared curl-noise flow into a single creature, a tornado of black-chrome beads that threads itself
+  // through the letters' gates (under one wall, over the other). When attention moves on, the letters it drank from
+  // rebuild, first out first back: beads peel off its tail and stream home, and the front recedes as they land. When the
+  // pointer leaves the name it all flows back and the creature is gone.
+  const COARSE = matchMedia('(pointer: coarse)').matches;
+  // every knob in one place, for live tuning. U = the name's unit (font size x 0.06, about 16 px at 1280 wide)
+  const CFG = {
+    speed: 2.0,                      // the creature's clock (2x Needle)
+    // the dissolve
+    floor: 1.0,                      // the most of a letter that dissolves (fraction of its ink): the whole letter
+    drainTime: 6.0,                  // s for a touched letter to dissolve to its floor
+    refillTime: 3.4,                 // s for a letter to rebuild from its floor
+    refillPar: 2,                    // letters rebuilding at once (when more than two wait)
+    vFront: 7.0,                     // fastest the front moves while eating, x U per s
+    vLead: 30.0,                     // ... and before it reaches the ink, x U per s
+    nLo: 1.0, sLo: 2.6,              // the bite's shape: noise amplitude and wavelength, x U
+    nHi: 0.14, sHi: 0.42,            // fine eaten detail along the edge: amplitude and wavelength, x U
+    round: 0.2,                      // rounding where the front meets a stroke's edge, x U
+    lip: 0.22, lipAt: 0.3, lipW: 0.24, // the wet lip riding a moving edge: height, distance in from the edge, width, x U
+    fragA: 5.0,                      // a piece the front cuts off smaller than this (x U^2) dissolves at once, never lingers
+    fragR: 0.8,                      // ... over this much more of the front's travel, x U
+    core: 0.6,                       // how much later the middle of a stroke goes than its edges (x its depth)
+    keep: 0.0, keepMin: 0.0,         // the thread left down a stroke's middle (fraction of its width, min half-width x U); 0 = none: letters dissolve completely
+    // particles
+    share: COARSE ? 0.1 : 0.022,     // ink each particle carries, x U^2
+    maxParts: COARSE ? 240 : 900,    // most alive at once
+    pR: COARSE ? 0.2 : 0.105,        // particle radius, x U
+    pRv: COARSE ? 0.05 : 0.035,      // ... give or take, x U
+    soft: 0.035,                     // their field's softness (how readily neighbours merge), x U
+    merge: 0.12,                     // how far they merge with the ink they leave or meet, x U
+    sz: 0.95,                        // their material (0.3 bio-like .. 1 name-like gloss)
+    kick: 2.4,                       // speed they peel off the edge, x U per s
+    swirl: 3.5, swirlL: 8.0,         // the shared curl-noise flow: speed (x U per s) and wavelength (x U)
+    tauV: 0.3,                       // s for a particle to take up the flow
+    buildMs: 3,                      // ms a frame spent preparing a newly touched letter's dissolve
+    streams: COARSE ? 3 : 5,         // nozzles riding each front: particles leave there one after another, as liquid threads
+    streamFrac: 0.7,                 // ... the share of particles that leave by them (the rest are dust off the whole edge)
+    link: 0.9,                       // a stream's particles closer than this (x U) are joined by a neck...
+    neck: 0.62,                      // ... this thick (x the smaller particle's radius), thinning to nothing as they part
+    streak: 0.026,                   // s of motion each particle is stretched over (a teardrop along its path)
+    tOut: 0.85, vOut: 650,           // flight into the creature: s, plus distance / vOut (px per s)
+    tBack: 1.0,                      // s, flight from the creature's tail home to the letter
+    // the creature's size (x rb, the body radius the smallest gate allows)
+    bead: COARSE ? 1.05 : 0.75,      // bead radius on open paper
+    beadWall: COARSE ? 0.6 : 0.5,    // bead radius squeezed through a wall
+    open: COARSE ? 2.6 : 3.0,        // open coil radius, x the open bead radius (a funnel: 0.6x at the head .. 1x at the tail)
+    wall: 0.75,                      // coil radius through a wall
+    strands: COARSE ? 2 : 3,         // most ribbons (phones: two)
+    ribW: 1.2,                       // a ribbon's half-width across the coil, x the bead radius
+    ribT: 0.5,                       // ... its half-thickness through the coil, x its half-width
+    coreR: 0.6,                      // the dark spine's radius, x the coil radius
+    envK: 0.6,                       // the room's reflection in the ribbons (the crest line is on top)
+    vari: 0.13,                      // the varicose swell running down each ribbon (fraction of its width)
+    fling: 1.6,                      // how far a flung droplet flies clear of the column, x the open bead radius
+    hair: COARSE ? 0.4 : 1.0,        // the pale hairline where a ribbon crosses over one behind it (lighter on small phone bodies)
+    flingP: 0.8,                     // chance a droplet slot fires each cycle (0.9 s) while spinning hard
+    // spin
+    omHi: 13.0,                      // rad/s while attended
+    omLo: 1.8,                       // rad/s once settled
+    tauUp: 0.9, tauDn: 2.4,          // s: spin-up and spin-down time constants
+    rhoIn: 0.36,                     // (v2's inner strands; the ribbons have none)
+    wob: 0.9,                        // precession amplitude, x open bead radius
+  };
+  const NODES = COARSE ? 14 : 24, NDR = 6;
+  const SB = { t: 0, act: null, eel: null, hide: false, vx: 0, vy: 0, px: null, py: null };
+  const eelU = new Float32Array(32 * 4), eel2U = new Float32Array(32 * 4), tubeU = new Float32Array(6 * 4), tgU = new Float32Array(24), dBox = new Float32Array(4);
+  const drU = new Float32Array(NDR * 4), dr2U = new Float32Array(NDR * 4);
+  let nEel = 0;
+  const ss01 = (a, b, x) => { let t = (x - a) / (b - a); t = t < 0 ? 0 : t > 1 ? 1 : t; return t * t * (3 - 2 * t); };
+  const wrapA = a => Math.atan2(Math.sin(a), Math.cos(a));
+  const nameU = () => L.fs * 0.06;
+  // a fixed-seed generator: the creature's choices are the same on every run
+  let rs = 0x9e3779b9;
+  const rnd = () => { rs = (rs + 0x6d2b79f5) | 0; let t = Math.imul(rs ^ (rs >>> 15), 1 | rs); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+  // ---- the dissolve ----
+  // per letter (DR): P (contact point), e (eat order over the letter's window: where the front eats first), ord/es/cw (its
+  // ink sorted by eat order, with the area eaten so far), R (the front), RL (the launch front: while rebuilding it runs a
+  // flight ahead of R), R0 (the front well clear of the ink: nothing eaten, nothing showing), Rf (the floor), mode
+  // (0 dissolving, 1 rebuilding), t0 (when it began, for first out first back)
+  const DR = new Map();
+  const PT = { list: [], fade: 1, buf: new Float32Array(CFG.maxParts * 12) };
+  const lbE = (d, R) => { let lo = 0, hi = d.es.length; while (lo < hi) { const m = (lo + hi) >> 1; if (d.es[m] < R) lo = m + 1; else hi = m; } return lo; };
+  const areaAt = (d, R) => d.cw[lbE(d, R)];
+  // a touch begins a letter's dissolve. Its eat order: distance from the contact point plus the letter's own noise. A piece
+  // of ink that the front would cut off and leave small (a serif, the end of a stroke) gets a fast order of its own, from
+  // its near side, so it goes in a moment instead of lingering; then the ink is sorted by eat order
+  // (it is built a slice at a time, a few ms a frame, so a touch never costs a dropped frame: see disStep)
+  function* disBuild(g, P) {
+    const z = g.dz, U = nameU(), [bx, by] = L.box, W = z.w, n = W * z.h, e = new Float32Array(n);
+    // deep inside a stroke goes a little later than its edges, so a stroke the front crosses thins as it goes
+    const bias = CFG.core, cr = z.core;
+    for (let y = 0; y < z.h; y++) {
+      for (let x = 0; x < W; x++) { const k = y * W + x; e[k] = Math.hypot(bx + z.X0 + x + 0.5 - P[0], by + z.Y0 + y + 0.5 - P[1]) + z.nz[k] + bias * Math.max(0, z.sd[k]); }
+      if (y % 64 === 63) yield;
+    }
+    // the ink that can go (all but the threads), weighted by how much of each pixel it is
+    const ink = [], wt = new Float32Array(n), mask = []; let sdMax = 0, Aall = 0;
+    for (let k = 0; k < n; k++) {
+      const sd = z.sd[k];
+      if (sd > -0.5) { Aall += Math.min(1, sd + 0.5); wt[k] = Math.min(1, sd + 0.5) * Math.max(0, Math.min(1, cr[k] - sd + 0.5)); if (wt[k] > 0) ink.push(k); }
+      if (sd > -1.5) mask.push(k); sdMax = Math.max(sdMax, sd);
+    }
+    // the paper round the letter goes no later than its last ink, so once the letter is gone no trace of its edge (the
+    // contact shade on the paper) is left on the far side as a pale ghost
+    { let eMax = -1e9; for (const k of ink) if (e[k] > eMax) eMax = e[k]; if (eMax > -1e9) for (let k = 0; k < n; k++) if (z.sd[k] <= -0.5 && e[k] > eMax - 30) e[k] = Math.min(e[k], eMax - 30); }   // (30 px early: deep enough into the bite that the paper there shades as clean paper)
+    // sorted by eat order (a native numeric sort of packed keys: order to 1/256 px, then index)
+    const table = () => {
+      const m = ink.length, key = new Float64Array(m), ord = new Int32Array(m), es = new Float32Array(m), cw = new Float32Array(m + 1);
+      for (let i = 0; i < m; i++) key[i] = Math.floor((e[ink[i]] + 2048) * 256) * 262144 + ink[i];
+      key.sort();
+      for (let i = 0; i < m; i++) { const k = key[i] % 262144; ord[i] = k; es[i] = e[k]; cw[i + 1] = cw[i] + wt[k]; }
+      return { ord, es, cw };
+    };
+    const at = (T, a) => { let lo = 0, hi = T.es.length - 1; while (lo < hi) { const m = (lo + hi) >> 1; if (T.cw[m + 1] < a) lo = m + 1; else hi = m; } return T.es[lo]; };
+    yield;
+    let T = table();
+    yield;
+    const A = Aall, Af = Math.min(CFG.floor * A, T.cw[T.cw.length - 1]), Rf0 = at(T, Af), Amin = CFG.fragA * U * U, dR = CFG.fragR * U;
+    // (what is left at a front position R: ahead of the front, or a thread. A piece holding some thread is tied to the
+    // whole letter; the window's border is never ink, so no bounds checks are needed)
+    const sdv = z.sd, lab = new Int32Array(n), st = new Int32Array(n), mem = new Int32Array(n), NL = 16, e0 = T.es[0];
+    const thr = new Uint8Array(n); for (const k of mask) thr[k] = sdv[k] > cr[k] ? 1 : 0;
+    let gen = 0;
+    for (let l = 1; l <= NL; l++) {
+      const R = e0 + (Rf0 + 0.5 * U - e0) * l / NL, base = gen;   // (labels from earlier rungs are all <= base)
+      for (const s0 of mask) {
+        if (lab[s0] > base || !(e[s0] > R || thr[s0])) continue;
+        const id = ++gen; let sp = 0, nm = 0, a = 0, lo = 1e9, hi = -1e9, tied = false; lab[s0] = id; st[sp++] = s0;
+        while (sp) {
+          const k = st[--sp]; mem[nm++] = k; const v = sdv[k]; a += v > 0.5 ? 1 : v > -0.5 ? v + 0.5 : 0;
+          const ek = e[k]; if (ek < lo) lo = ek; if (ek > hi) hi = ek;
+          if (thr[k]) tied = true;
+          let j = k - 1; if (lab[j] <= base && sdv[j] > -1.5 && (e[j] > R || thr[j])) { lab[j] = id; st[sp++] = j; }
+          j = k + 1; if (lab[j] <= base && sdv[j] > -1.5 && (e[j] > R || thr[j])) { lab[j] = id; st[sp++] = j; }
+          j = k - W; if (lab[j] <= base && sdv[j] > -1.5 && (e[j] > R || thr[j])) { lab[j] = id; st[sp++] = j; }
+          j = k + W; if (lab[j] <= base && sdv[j] > -1.5 && (e[j] > R || thr[j])) { lab[j] = id; st[sp++] = j; }
+        }
+        if (a < Amin && !tied) for (let i = 0; i < nm; i++) { const k = mem[i]; e[k] = Math.min(e[k], R + dR * (e[k] - lo) / (hi - lo + 1e-3)); }
+      }
+      if (l % 3 === 0) yield;
+    }
+    yield;
+    // round the ink, the paper's order never lags the ink beside it, so no trace of the outline is left where ink has gone
+    for (let pass = 0; pass < 2; pass++) {
+      const f = pass === 0;
+      for (let y = f ? 1 : z.h - 2; f ? y < z.h - 1 : y >= 1; y += f ? 1 : -1) for (let x = f ? 1 : W - 2; f ? x < W - 1 : x >= 1; x += f ? 1 : -1) {
+        const k = y * W + x; if (z.sd[k] > 0.5) continue;
+        const o = f ? -1 : 1, a = e[k + o] + 1, b = e[k + o * W] + 1, c = e[k + o * W + o] + 1.4142, d2 = e[k + o * W - o] + 1.4142;
+        e[k] = Math.min(e[k], a, b, c, d2);
+      }
+      yield;
+    }
+    T = table();
+    yield;
+    // its slope, so the shader's edge is crisp and even
+    const gm = new Float32Array(n).fill(1);
+    for (let y = 1; y < z.h - 1; y++) for (let x = 1; x < W - 1; x++) { const k = y * W + x; gm[k] = Math.min(3, Math.max(0.35, Math.hypot(e[k + 1] - e[k - 1], e[k + W] - e[k - W]) / 2)); }
+    const Rf = at(T, Af) + (CFG.floor >= 1 ? 1.2 * U : 0), k2 = 2 * CFG.round * U;   // dissolving the whole letter: the front runs a little past its last ink so no sliver is left
+    const d = Object.assign({ g, P, t0: SB.t, e, gm, A, Af, Rf, eoff: Rf, acc: 0, hist: [], dwell: 0, act: 0, mode: 0, sh: Math.max(CFG.share * U * U, Af / CFG.maxParts) }, T);
+    // nothing changes on the page until the front is this close to the ink (height, coverage and lip all exactly as at rest)
+    d.R0 = T.es[0] - 2 * (Math.max(sdMax, U) + k2 + 2); d.R = d.RL = d.R0;
+    yield;
+    disUpload(d);
+    return d;
+  }
+  // build a letter's dissolve now, all at once (tests)
+  function disStart(g, P) { const it = disBuild(g, P); for (;;) { const r = it.next(); if (r.done) return r.value; } }
+  // advance the builds in progress within a few ms; a finished one becomes the letter's dissolve
+  const JOBS = new Map();
+  function disStep() {
+    const t0 = performance.now();
+    for (const [li, J] of JOBS) {
+      while (performance.now() - t0 < CFG.buildMs) { const r = J.it.next(); if (r.done) { r.value.t0 = J.t0; DR.set(li, r.value); JOBS.delete(li); break; } }
+      if (performance.now() - t0 >= CFG.buildMs) break;
+    }
+  }
+  function disUpload(d) {
+    const g = d.g, z = g.dz, c = g.c, b = DIS.buf, Wt = DIS.w;
+    for (let y = 0; y < z.h; y++) for (let x = 0; x < z.w; x++) {
+      const k = y * z.w + x; if (z.sd[k] < -60) continue;   // not this letter's ground
+      const i = ((z.Y0 + y) * Wt + z.X0 + x) * 4 + c;
+      b[i] = d.e[k] - d.eoff; b[i + 2] = d.gm[k];
+    }
+    gl.activeTexture(gl.TEXTURE7); gl.bindTexture(gl.TEXTURE_2D, disTex);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.pixelStorei(gl.UNPACK_ROW_LENGTH, Wt); gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, z.X0); gl.pixelStorei(gl.UNPACK_SKIP_ROWS, z.Y0);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, z.X0, z.Y0, z.w, z.h, gl.RGBA, gl.FLOAT, b);
+    gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0); gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0); gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
+  }
+  // how far inside what is left of the letter a point is, against the front (the JS twin of the shader's)
+  function disQ(g, x, y) {
+    const d = DR.get(g.li); if (!d) return 1e3;
+    const z = g.dz, fx = x - L.box[0] - 0.5 - z.X0, fy = y - L.box[1] - 0.5 - z.Y0, X = Math.floor(fx), Y = Math.floor(fy);
+    if (X < 0 || Y < 0 || X >= z.w - 1 || Y >= z.h - 1) return 1e3;
+    const u = fx - X, v = fy - Y, i = Y * z.w + X, e = d.e;
+    const ev = (e[i] * (1 - u) + e[i + 1] * u) * (1 - v) + (e[i + z.w] * (1 - u) + e[i + z.w + 1] * u) * v;
+    return Math.max((ev - d.R) / d.gm[i], sdfQ(g, x, y) - g.dz.core[i]);
+  }
+  const drainedFrac = li => { const d = DR.get(li); return d ? areaAt(d, d.R) / d.Af : 0; };
+  // the nearest point of the letter's outline: a bite starts at an edge
+  function nearestEdge(g, x, y) {
+    const q = g.sdf; let best = null, bd = 1e18;
+    for (let yy = 1; yy < q.h - 1; yy++) for (let xx = 1; xx < q.w - 1; xx++) {
+      const v = q.d[yy * q.w + xx]; if (v < -0.5 || v > 1.5) continue;
+      const X = q.x0 + xx * q.st, Y = q.y0 + yy * q.st, d2 = (X - x) ** 2 + (Y - y) ** 2;
+      if (d2 < bd) { bd = d2; best = [X, Y]; }
+    }
+    return best;
+  }
+  // ---- the body: M2 Needle ----
+  // The body lives on a track: a polyline of the head's own positions, each with a depth z (-1 under the letters' ink,
+  // +1 over it) and its arc length. The head sits at arc length E.sh on that track and every node of the body lies on it
+  // behind the head, so the body goes exactly where the head went: through the same gap, under the same wall. Depth only
+  // ever changes on open paper, so nothing pops where it is covered.
+  // The letters give it all its ground. At load each name letter is searched for gates: straight chords that cross a
+  // wall of ink, a gap of paper wide enough for the body, and a second wall (the counters of A and P, the bays between
+  // the strokes of M, H, K, the room under the arms of T and E). The creature sews itself through a gate one pass at a
+  // time, under one wall and over the other, flipping the gate's parity each pass. The pointer is only attention: it
+  // decides which gate is worth going to and where the head looks when it is still. It never pulls the head.
+  const NZ = { gates: [], g: null, rb: 7, rmin: 17, lmax: 190, mref: 1, capH: 190 };
+  const att = { x: 0, y: 0, vx: 0, vy: 0, sal: 0, on: false, init: false };
+  function holeR(q) {   // the smallest counter's inscribed radius in a letter crop (1e9 if none)
+    const n = q.w * q.h, seen = new Uint8Array(n), st = [];
+    const open = i => q.d[i] <= 0;
+    const push = i => { if (!seen[i] && open(i)) { seen[i] = 1; st.push(i); } };
+    for (let x = 0; x < q.w; x++) { push(x); push((q.h - 1) * q.w + x); }
+    for (let y = 0; y < q.h; y++) { push(y * q.w); push(y * q.w + q.w - 1); }
+    while (st.length) { const i = st.pop(), x = i % q.w; if (x > 0) push(i - 1); if (x < q.w - 1) push(i + 1); if (i >= q.w) push(i - q.w); if (i < n - q.w) push(i + q.w); }
+    let best = 1e9;
+    for (let s = 0; s < n; s++) if (!seen[s] && open(s)) {
+      let mx = 0, cnt = 0; seen[s] = 1; st.push(s);
+      while (st.length) { const i = st.pop(), x = i % q.w; cnt++; mx = Math.max(mx, -q.d[i]); if (x > 0) push(i - 1); if (x < q.w - 1) push(i + 1); if (i >= q.w) push(i - q.w); if (i < n - q.w) push(i + q.w); }
+      if (cnt > 60) best = Math.min(best, mx);
+    }
+    return best;
+  }
+  // distance to the nearest ink of the name (positive inside), from the load-time grid; off the grid counts as blocked
+  function gD(x, y) {
+    const G = NZ.g, fx = (x - G.x0) / G.ST - 0.5, fy = (y - G.y0) / G.ST - 0.5, i = Math.floor(fx), j = Math.floor(fy);
+    if (i < 0 || j < 0 || i >= G.gw - 1 || j >= G.gh - 1) return 50;
+    const u = fx - i, v = fy - j, k = j * G.gw + i, D = G.D;
+    return (D[k] * (1 - u) + D[k + 1] * u) * (1 - v) + (D[k + G.gw] * (1 - u) + D[k + G.gw + 1] * u) * v;
+  }
+  // is there ink here right now (the letter's outline, thinned where it is draining)?
+  function inkAt(x, y, m = 0) {
+    const G = NZ.g; if (!G) return false;
+    const i = Math.floor((x - G.x0) / G.ST), j = Math.floor((y - G.y0) / G.ST);
+    if (i < 0 || j < 0 || i >= G.gw || j >= G.gh) return false;
+    const li = G.own[j * G.gw + i]; if (li < 0) return false;
+    const g = L.glyphs[li]; return Math.min(sdfQ(g, x, y), disQ(g, x, y)) > m;
+  }
+  function needleBuild() {
+    const U = L.fs * 0.06, ST = COARSE ? 2 : 3;
+    let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+    for (const g of L.nameLetters) { const q = g.sdf; if (!q) continue; x0 = Math.min(x0, q.x0); y0 = Math.min(y0, q.y0); x1 = Math.max(x1, q.x0 + q.w); y1 = Math.max(y1, q.y0 + q.h); }
+    const [bx, by, bw, bh] = L.box, mg = 20;
+    x0 = Math.max(x0, bx + mg); y0 = Math.max(y0, by + mg); x1 = Math.min(x1, bx + bw - mg); y1 = Math.min(y1, by + bh - mg);
+    const gw = Math.max(2, Math.ceil((x1 - x0) / ST)), gh = Math.max(2, Math.ceil((y1 - y0) / ST)), n = gw * gh;
+    const D = new Float32Array(n), own = new Int16Array(n);
+    for (let j = 0; j < gh; j++) for (let i = 0; i < gw; i++) {
+      const x = x0 + (i + 0.5) * ST, y = y0 + (j + 0.5) * ST; let b = -80, o = -1;
+      for (const g of L.nameLetters) { const q = g.sdf; if (!q || x < q.x0 || y < q.y0 || x >= q.x0 + q.w - 1 || y >= q.y0 + q.h - 1) continue; const v = sdfQ(g, x, y); if (v > b) { b = v; o = g.li; } }
+      D[j * gw + i] = b; own[j * gw + i] = b > -40 ? o : -1;
+    }
+    NZ.g = { x0, y0, ST, gw, gh, D, own, cost: new Float32Array(n), dist: new Float32Array(n), from: new Int32Array(n), done: new Uint8Array(n), reach: new Uint8Array(n), heap: new Int32Array(n * 2 + 8) };
+    let rh = 1e9, area = 0, cnt = 0;
+    for (const g of L.nameLetters) { const q = g.sdf; if (!q) continue; let a = 0; for (const v of q.d) if (v > 0) a++; area += a * q.st * q.st; cnt++; rh = Math.min(rh, holeR(q)); }
+    NZ.mref = Math.max(1, area / Math.max(1, cnt));
+    NZ.rb = Math.max(2.4, Math.min(0.42 * U, 0.42 * rh));
+    NZ.rmin = 2.4 * NZ.rb; NZ.lmax = Math.max(11.5 * U, COARSE ? 90 : 0); NZ.capH = 0.7 * L.fs;
+    // paper the body can reach from outside the name without crossing ink
+    const G = NZ.g, ok = i => -D[i] >= 1.2 * NZ.rb, st = [];
+    const push = i => { if (!G.reach[i] && ok(i)) { G.reach[i] = 1; st.push(i); } };
+    for (let i = 0; i < gw; i++) { push(i); push((gh - 1) * gw + i); }
+    for (let j = 0; j < gh; j++) { push(j * gw); push(j * gw + gw - 1); }
+    while (st.length) { const i = st.pop(), x = i % gw; if (x > 0) push(i - 1); if (x < gw - 1) push(i + 1); if (i >= gw) push(i - gw); if (i < n - gw) push(i + gw); }
+    NZ.gates = [];
+    for (const g of L.nameLetters) if (g.sdf) gatesOf(g);
+  }
+  const reachAt = (x, y) => { const G = NZ.g, i = Math.floor((x - G.x0) / G.ST), j = Math.floor((y - G.y0) / G.ST); return i >= 0 && j >= 0 && i < G.gw && j < G.gh && G.reach[j * G.gw + i] === 1; };
+  const chP = (c, t) => [c.ox + c.ux * t, c.oy + c.uy * t];
+  function gatesOf(g) {
+    const q = g.sdf, U = L.fs * 0.06, rb = NZ.rb, rimD = 1.7 * rb, preD = rimD + 0.8 * NZ.rmin;
+    let ix0 = 1e9, iy0 = 1e9, ix1 = -1e9, iy1 = -1e9;
+    for (let yy = 0; yy < q.h; yy++) for (let xx = 0; xx < q.w; xx++) if (q.d[yy * q.w + xx] > 0) { const X = q.x0 + xx, Y = q.y0 + yy; ix0 = Math.min(ix0, X); iy0 = Math.min(iy0, Y); ix1 = Math.max(ix1, X); iy1 = Math.max(iy1, Y); }
+    if (ix1 < ix0) return;
+    const cx = (ix0 + ix1) / 2, cy = (iy0 + iy1) / 2, R = 0.5 * Math.hypot(ix1 - ix0, iy1 - iy0) + preD + 4;
+    const sd = (x, y) => sdfQ(g, x, y);
+    const cosAt = (x, y, ux, uy) => { const gx = sd(x + 1, y) - sd(x - 1, y), gy = sd(x, y + 1) - sd(x, y - 1), l = Math.hypot(gx, gy); return l < 1e-3 ? 0 : Math.abs(gx * ux + gy * uy) / l; };
+    const clr = (x, y) => -gD(x, y);
+    const chords = [];
+    for (let k = 0; k < 12; k++) {
+      const th = k * Math.PI / 12, ux = Math.cos(th), uy = Math.sin(th), nx = -uy, ny = ux;
+      for (let off = -R; off <= R; off += 3) {
+        const ox = cx + nx * off, oy = cy + ny * off;
+        const runs = []; let cur = null;
+        for (let t = -R; t <= R; t += 1) { const ink = sd(ox + ux * t, oy + uy * t) > 0; if (!cur || cur.ink !== ink) { cur = { ink, t0: t, t1: t }; runs.push(cur); } else cur.t1 = t; }
+        for (let r = 1; r + 3 < runs.length; r++) {
+          const A = runs[r], Pp = runs[r + 1], B = runs[r + 2], pre = runs[r - 1], post = runs[r + 3];
+          if (!A.ink || Pp.ink || !B.ink) continue;
+          const a0 = A.t0 - 0.5, a1 = A.t1 + 0.5, b0 = B.t0 - 0.5, b1 = B.t1 + 0.5, wA = a1 - a0, wB = b1 - b0, gap = b0 - a1;
+          if (wA < 3 || wB < 3 || wA > 2.9 * U || wB > 2.9 * U || gap < 2.5 * rb || gap > 0.45 * NZ.capH) continue;
+          if (a0 - pre.t0 < preD - 1 || post.t1 - b1 < preD - 1) continue;   // straight paper before and after
+          const c = { li: g.li, ox, oy, ux, uy, a0, a1, b0, b1 };
+          let bad = false;
+          for (const t of [a0 - rimD, a0 - (rimD + preD) / 2, a0 - preD, b1 + rimD, b1 + (rimD + preD) / 2, b1 + preD]) {
+            const [x, y] = chP(c, t); if (clr(x, y) < 1.14 * rb || !reachAt(x, y)) { bad = true; break; }
+          }
+          if (bad) continue;
+          let gmax = 0, gmin = 1e9;
+          for (let t = a1 + 1; t < b0; t += 1.5) { const [x, y] = chP(c, t), v = clr(x, y); gmax = Math.max(gmax, v); if (t > a1 + 1.6 * rb && t < b0 - 1.6 * rb) gmin = Math.min(gmin, v); }
+          if (gmax < 1.14 * rb || gmin < 0.75 * rb) continue;
+          const cm = Math.min(cosAt(...chP(c, a0), ux, uy), cosAt(...chP(c, a1), ux, uy), cosAt(...chP(c, b0), ux, uy), cosAt(...chP(c, b1), ux, uy));
+          if (cm < 0.4) continue;
+          // a wall must be crossed, not run along: its length on the chord against the stroke's own width there
+          const obl = t0 => t1 => (t1 - t0) / Math.max(2, 2 * sd(...chP(c, (t0 + t1) / 2)));
+          const oA = obl(a0)(a1), oB = obl(b0)(b1);
+          if (oA > 1.6 || oB > 1.6) continue;
+          c.score = Math.pow(cm, 1.5) / (oA * oB) * Math.min(1, gmax / (2.1 * rb)) / (1 + (wA + wB) / (4 * U)) / (1 + gap / (0.3 * NZ.capH));
+          c.mA = chP(c, (a0 + a1) / 2); c.mB = chP(c, (b0 + b1) / 2); c.mid = chP(c, (a1 + b0) / 2);
+          chords.push(c);
+        }
+      }
+    }
+    chords.sort((a, b) => b.score - a.score);
+    const near = (p, q, r) => Math.hypot(p[0] - q[0], p[1] - q[1]) < r;
+    const gs = [];
+    for (const c of chords) {
+      // one gate per stretch of paper and crossing direction: chords nearby at a similar angle are the same gate
+      const c0 = G => G.chords[0];
+      let G = gs.find(G => (near(c.mA, G.mA, 14) && near(c.mB, G.mB, 14)) || (near(c.mA, G.mB, 14) && near(c.mB, G.mA, 14)));
+      if (!G) G = gs.find(G => near(c.mid, G.mid, 0.22 * NZ.capH) && Math.abs(c.ux * c0(G).ux + c.uy * c0(G).uy) > 0.77);
+      if (G && G.chords.length && c.score < 0.5 * c0(G).score) continue;
+      if (!G) { G = { li: g.li, mA: c.mA, mB: c.mB, mid: c.mid, chords: [], par: hash(g.li * 3.1 + gs.length) > 0.5 ? 1 : -1, tUsed: -1e9, id: NZ.gates.length + gs.length, k: 0 }; gs.push(G); }
+      if (G.chords.length < 4 && G.chords.every(o => !near(o.mid, c.mid, 1.6 * rb) || Math.abs(o.ux * c.uy - o.uy * c.ux) > 0.4)) {
+        // a chord that runs the other way through the same walls is the same chord reversed: keep the gate's orientation
+        if (G.chords.length && c.ux * c0(G).ux + c.uy * c0(G).uy < 0) { Object.assign(c, { ux: -c.ux, uy: -c.uy, ox: c.ox, oy: c.oy, a0: -c.b1, a1: -c.b0, b0: -c.a1, b1: -c.a0 }); const t = c.mA; c.mA = c.mB; c.mB = t; }
+        G.chords.push(c);
+      }
+    }
+    for (const G of gs.filter(G => G.chords[0].score > 0.12).slice(0, 7)) {
+      G.id = NZ.gates.length; G.chords.forEach(c => { c.G = G; });
+      // can it be sewn (there and back on two chords side by side), or only passed through once?
+      G.alt = G.chords.some(a => G.chords.some(b => a !== b && Math.abs(a.ux * b.ux + a.uy * b.uy) > 0.9 && Math.abs((a.mid[0] - b.mid[0]) * b.uy - (a.mid[1] - b.mid[1]) * b.ux) >= 2.2 * rb));
+      NZ.gates.push(G);
+    }
+  }
+  // ---- planning on the paper: A* over the grid, string-pulled, then driven by a curvature-limited head ----
+  // the cost of crossing each cell: ink is expensive, paper close to ink a little dearer, open paper cheap. Draining
+  // only thins the letters, so the load-time outline is a safe (slightly conservative) map
+  function costGrid() {
+    const G = NZ.g, rb = NZ.rb, n = G.gw * G.gh;
+    if (G.costOk) return;
+    for (let i = 0; i < n; i++) { const d = G.D[i], c = -d; G.cost[i] = d > 0 ? 30 : c < rb + 1.5 ? 6 : 1 + 0.012 * Math.max(0, c - 26); }
+    G.costOk = true;
+  }
+  function astar(sx, sy, tx, ty) {
+    const G = NZ.g, W = G.gw, H = G.gh, ST = G.ST, n = W * H;
+    const ci = (x, y) => Math.min(H - 1, Math.max(0, Math.floor((y - G.y0) / ST))) * W + Math.min(W - 1, Math.max(0, Math.floor((x - G.x0) / ST)));
+    const s = ci(sx, sy), t = ci(tx, ty), tiX = t % W, tiY = Math.floor(t / W);
+    G.dist.fill(1e30); G.done.fill(0);
+    const hp = G.heap, fv = new Float32Array(n); let hn = 0;
+    const hpush = i => { let k = hn++; hp[k] = i; while (k > 0) { const p = (k - 1) >> 1; if (fv[hp[p]] <= fv[hp[k]]) break; const tmp = hp[p]; hp[p] = hp[k]; hp[k] = tmp; k = p; } };
+    const hpop = () => { const top = hp[0]; hp[0] = hp[--hn]; let k = 0; for (;;) { const l = 2 * k + 1, r = l + 1; let m = k; if (l < hn && fv[hp[l]] < fv[hp[m]]) m = l; if (r < hn && fv[hp[r]] < fv[hp[m]]) m = r; if (m === k) break; const tmp = hp[m]; hp[m] = hp[k]; hp[k] = tmp; k = m; } return top; };
+    const hh = i => { const dx = Math.abs(i % W - tiX), dy = Math.abs(Math.floor(i / W) - tiY); return ST * (Math.max(dx, dy) + 0.414 * Math.min(dx, dy)); };
+    G.dist[s] = 0; G.from[s] = -1; fv[s] = hh(s); hpush(s);
+    let it = 0;
+    while (hn && it++ < n * 2) {
+      const a = hpop(); if (G.done[a]) continue; G.done[a] = 1;
+      if (a === t) break;
+      const ax = a % W, ay = Math.floor(a / W);
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        if (!dx && !dy) continue; const bx = ax + dx, by = ay + dy; if (bx < 0 || by < 0 || bx >= W || by >= H) continue;
+        const b = by * W + bx; if (G.done[b]) continue;
+        const nd = G.dist[a] + 0.5 * (G.cost[a] + G.cost[b]) * ST * (dx && dy ? 1.414 : 1);
+        if (nd < G.dist[b]) { G.dist[b] = nd; G.from[b] = a; fv[b] = nd + hh(b); hpush(b); }
+      }
+    }
+    if (!G.done[t]) return null;
+    const cells = []; for (let i = t; i >= 0; i = G.from[i]) cells.push(i);
+    cells.reverse();
+    const pts = cells.map(i => [G.x0 + (i % W + 0.5) * ST, G.y0 + (Math.floor(i / W) + 0.5) * ST, G.cost[i]]);
+    pts[0] = [sx, sy, pts[0][2]]; pts[pts.length - 1] = [tx, ty, pts[pts.length - 1][2]];
+    // string-pull: straight runs wherever the line costs no more than the cells the search went through
+    const costAt = (x, y) => G.cost[ci(x, y)];
+    const los = (p, q, lim) => { const l = Math.hypot(q[0] - p[0], q[1] - p[1]), m = Math.ceil(l / (ST * 0.6)); for (let k = 1; k < m; k++) { const u = k / m; if (costAt(p[0] + (q[0] - p[0]) * u, p[1] + (q[1] - p[1]) * u) > lim + 1e-3) return false; } return true; };
+    const out = [pts[0]]; let a = 0;
+    while (a < pts.length - 1) {
+      let b = a + 1, lim = Math.max(pts[a][2], pts[b][2]);
+      while (b + 1 < pts.length) { const l2 = Math.max(lim, pts[b + 1][2]); if (!los(pts[a], pts[b + 1], Math.max(l2, 1.6))) break; lim = l2; b++; }
+      out.push(pts[b]); a = b;
+    }
+    return out.map(p => [p[0], p[1]]);
+  }
+  // drive a unicycle head along a guide polyline: it can only turn so fast for the distance it covers (minimum turning
+  // radius), and aims at a point a little ahead on the guide. o.wave: heading offset as a function of distance travelled
+  function pursue(x, y, hd, guide, o = {}) {
+    const ds = 2, kmax = (o.k || 1) / NZ.rmin, La = o.la || 1.3 * NZ.rmin, out = [];
+    guide = guide.slice();
+    { const a = guide[guide.length - 2] || [x, y], b = guide[guide.length - 1], l = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1; guide.push([b[0] + (b[0] - a[0]) / l * 3 * La, b[1] + (b[1] - a[1]) / l * 3 * La]); }
+    const cum = [0]; for (let i = 1; i < guide.length; i++) cum.push(cum[i - 1] + Math.hypot(guide[i][0] - guide[i - 1][0], guide[i][1] - guide[i - 1][1]));
+    const tot = cum[cum.length - 1], stop = cum[cum.length - 2];
+    const at = s => { s = Math.max(0, Math.min(tot, s)); let i = 1; while (i < cum.length - 1 && cum[i] < s) i++; const l = cum[i] - cum[i - 1], u = l > 1e-6 ? (s - cum[i - 1]) / l : 0; return [guide[i - 1][0] + (guide[i][0] - guide[i - 1][0]) * u, guide[i - 1][1] + (guide[i][1] - guide[i - 1][1]) * u]; };
+    let gs = 0, trav = 0, net = 0; const hist = [];
+    const maxIt = Math.ceil(stop * 2.5 / ds) + Math.ceil(7 * NZ.rmin / ds);
+    for (let it = 0; it < maxIt; it++) {
+      let bs = gs, bd = 1e18;
+      for (let s = Math.max(0, gs - 2); s <= Math.min(tot, gs + 12); s += 1) { const p = at(s), d = (p[0] - x) ** 2 + (p[1] - y) ** 2; if (d < bd) { bd = d; bs = s; } }
+      gs = bs;
+      if (gs >= stop - 0.5) break;
+      const T = at(gs + La);
+      let want = Math.atan2(T[1] - y, T[0] - x);
+      if (o.wave) want += o.wave(trav, stop - gs);
+      const da = Math.max(-kmax * ds, Math.min(kmax * ds, wrapA(want - hd)));
+      hd += da; x += Math.cos(hd) * ds; y += Math.sin(hd) * ds; trav += ds;
+      // circling (a full turn within about one turning circle's length of travel): give up, the caller plans otherwise
+      net += da; hist.push(net); const back = Math.round(2.6 * Math.PI * NZ.rmin / ds);
+      if (hist.length > back && Math.abs(net - hist[hist.length - 1 - back]) > 1.8 * Math.PI) return [];
+      out.push([x, y]);
+    }
+    return out;
+  }
+  // ---- the track ----
+  function trkAt(E, s) {
+    const T = E.trk; let lo = 0, hi = T.length - 1;
+    if (s <= T[0].s) { const a = T[0], b = T[Math.min(1, hi)]; return [a.x, a.y, a.z, Math.atan2(b.y - a.y, b.x - a.x) || E.hd]; }
+    if (s >= T[hi].s) { const a = T[Math.max(0, hi - 1)], b = T[hi]; return [b.x, b.y, b.z, hi ? Math.atan2(b.y - a.y, b.x - a.x) : E.hd]; }
+    while (hi - lo > 1) { const m = (lo + hi) >> 1; if (T[m].s <= s) lo = m; else hi = m; }
+    const a = T[lo], b = T[hi], u = (s - a.s) / Math.max(1e-6, b.s - a.s);
+    return [a.x + (b.x - a.x) * u, a.y + (b.y - a.y) * u, a.z + (b.z - a.z) * u, Math.atan2(b.y - a.y, b.x - a.x)];
+  }
+  // drop whatever was planned beyond the head, then lay new ground ahead of it
+  function trkCut(E) {
+    const T = E.trk; while (T.length > 1 && T[T.length - 1].s > E.sh + 1e-6) T.pop();
+    const l = T[T.length - 1]; if (E.sh > l.s + 1e-3) { const [x, y, z] = trkAt(E, E.sh); T.push({ x, y, z, s: E.sh }); }
+  }
+  function trkAdd(E, pts, zs) {
+    const T = E.trk;
+    for (let i = 0; i < pts.length; i++) { const l = T[T.length - 1], d = Math.hypot(pts[i][0] - l.x, pts[i][1] - l.y); if (d < 0.8 && i < pts.length - 1) continue; if (d < 0.05) continue; T.push({ x: pts[i][0], y: pts[i][1], z: zs[i], s: l.s + d }); }
+    return T[T.length - 1].s;
+  }
+  function trkTrim(E) {   // keep some history behind the tail, so a probe can draw the whole body back
+    const T = E.trk, keep = E.sh - E.Lb - 1.2 * NZ.lmax; let k = 0;
+    while (k < T.length - 2 && T[k + 1].s < keep) k++;
+    if (k > 0) T.splice(0, k);
+  }
+  // depth along a stretch of paper: from z0 ramping to z1 near its end. Where there is no way round and the path has to
+  // cross ink, it slips under it (zo = -1), never crawls over the letters
+  function zTravel(pts, z0, z1, zo = -1) {
+    const n = pts.length, rb = NZ.rb, over = new Uint8Array(n), zs = new Array(n);
+    for (let i = 0; i < n; i++) if (inkAt(pts[i][0], pts[i][1], -0.6 * rb)) over[i] = 1;
+    const w = Math.ceil((rb + 5) / 2), ov = new Uint8Array(n);
+    for (let i = 0; i < n; i++) if (over[i]) for (let k = Math.max(0, i - w); k <= Math.min(n - 1, i + w); k++) ov[k] = 1;
+    for (let i = 0; i < n; i++) { const u = n > 1 ? i / (n - 1) : 1; zs[i] = ov[i] ? zo : z0 + (z1 - z0) * ss01(0.35, 0.85, u); }
+    for (let r = 0; r < 2; r++) for (let i = 1; i < n - 1; i++) if (!ov[i]) zs[i] = (zs[i - 1] + zs[i] + zs[i + 1]) / 3;
+    return zs;
+  }
+  // ---- size ----
+  function eelSize(E) {
+    const m = Math.max(0, E.mL), on = ss01(0, 40, m), f = m / NZ.mref;
+    E.Rm = NZ.rb * (0.55 + 0.45 * Math.min(1, Math.sqrt(f / 0.5))) * (0.5 + 0.5 * on);
+    E.Lb = Math.max(2.2 * E.Rm, NZ.lmax * (1 - Math.exp(-f / 0.1))) * on;
+  }
+  function mkEel(d) {
+    const hd = Math.atan2(d.vy, d.vx);
+    // a track behind the birth point too, straight back into the bite it gathers from, so the body has ground to lie on
+    // while it grows (a body piled on one point has no direction)
+    const Lt = 1.5 * NZ.lmax, trk = [];
+    for (let k = 8; k >= 1; k--) trk.push({ x: d.x - d.vx * Lt * k / 8, y: d.y - d.vy * Lt * k / 8, z: 1, s: -Lt * k / 8 });
+    trk.push({ x: d.x, y: d.y, z: 1, s: 0 });
+    const E = { hx: d.x, hy: d.y, hd, sh: 0, v: 0, trk, mode: 'born', tm: 0, mass: 0, mL: 0, nodes: [],
+                neck: 0, neckV: 0, gate: null, ch: null, dir: 1, nSt: 2, st: 0, look: 0, t0: SB.t, chk: 0 };
+    eelSize(E); SB.eel = E; TG.tubes = []; return E;
+  }
+  const capOf = () => NZ.capH;
+  function wallsOk(c) {
+    for (const [t0, t1] of [[c.a0, c.a1], [c.b0, c.b1]]) for (const u of [0.25, 0.5, 0.75]) { const [x, y] = chP(c, t0 + (t1 - t0) * u); if (!inkAt(x, y, 0.3)) return false; }
+    return true;
+  }
+  function rimOf(c, dir) {   // where the head waits before a pass, the point before it, and its heading
+    const rb = NZ.rb, rimD = 1.7 * rb, preD = rimD + 1.5 * NZ.rmin;
+    return dir > 0 ? { rim: chP(c, c.a0 - rimD), pre: chP(c, c.a0 - preD), hd: Math.atan2(c.uy, c.ux) }
+                   : { rim: chP(c, c.b1 + rimD), pre: chP(c, c.b1 + preD), hd: Math.atan2(-c.uy, -c.ux) };
+  }
+  function gateUtil(G, E) {
+    const c = G.chords.find(wallsOk); if (!c) return [0, null];
+    const sg = 0.5 * capOf(), d = Math.hypot(att.x - G.mid[0], att.y - G.mid[1]);
+    let u = Math.exp(-d * d / (2 * sg * sg));
+    if (G !== E.gate) u *= 1 - 0.6 * Math.exp(-(SB.t - G.tUsed) / 20);   // somewhere it has just been is less interesting
+    u *= Math.exp(-Math.hypot(E.hx - G.mid[0], E.hy - G.mid[1]) / 350);
+    u *= 1 - 0.5 * drainedFrac(G.li);   // a letter being drained is poorer ground
+    if (!G.alt) u *= 0.65;
+    return [u, c];
+  }
+  function bestGate(E, skip) {
+    let best = null, bu = 0, bc = null;
+    for (const G of NZ.gates) { if (G === skip) continue; const [u, c] = gateUtil(G, E); if (u > bu) { bu = u; best = G; bc = c; } }
+    return best ? { G: best, c: bc, u: bu } : null;
+  }
+  // ---- motion plans ----
+  function routeTo(E, c, dir) {   // the planned guide to a gate's rim (cost grid must be fresh)
+    const r = rimOf(c, dir), bx = r.pre[0] - Math.cos(r.hd) * NZ.rmin, by = r.pre[1] - Math.sin(r.hd) * NZ.rmin;
+    const far = -gD(bx, by) > NZ.rb + 1 && reachAt(bx, by);   // line up from a little further back when there is room
+    const path = astar(E.hx, E.hy, far ? bx : r.pre[0], far ? by : r.pre[1]);
+    if (!path) return null;
+    if (far) path.push(r.pre);
+    path.push(r.rim);
+    let len = 0, ink = 0; for (let i = 1; i < path.length; i++) len += Math.hypot(path[i][0] - path[i - 1][0], path[i][1] - path[i - 1][1]);
+    // what the search paid beyond distance (crossing ink) counts too
+    const G = NZ.g, ci = (x, y) => Math.min(G.gh - 1, Math.max(0, Math.floor((y - G.y0) / G.ST))) * G.gw + Math.min(G.gw - 1, Math.max(0, Math.floor((x - G.x0) / G.ST)));
+    for (let i = 1; i < path.length; i++) { const l = Math.hypot(path[i][0] - path[i - 1][0], path[i][1] - path[i - 1][1]), m = Math.ceil(l / G.ST); for (let k = 0; k < m; k++) { const u = k / m; ink += G.cost[ci(path[i - 1][0] + (path[i][0] - path[i - 1][0]) * u, path[i - 1][1] + (path[i][1] - path[i - 1][1]) * u)] > 10 ? G.ST : 0; } }
+    const a0 = Math.atan2(path[1][1] - E.hy, path[1][0] - E.hx);
+    return { path, cost: len + 4 * ink + 1.6 * NZ.rmin * Math.abs(wrapA(a0 - E.hd)) };
+  }
+  function goTo(E, c, dir, then, route) {   // travel along the paper to a gate's rim, arriving lined up with it
+    if (!route) { costGrid(); route = routeTo(E, c, dir); }
+    if (!route) return false;
+    const path = route.path;
+    const lam = 0.62 * Math.max(NZ.lmax * 0.6, E.Lb), amp = 0.22;
+    const wave = (s, rem) => amp * Math.sin(6.283 * s / lam) * ss01(0, 0.5 * lam, s) * ss01(1.2 * NZ.rmin, 2.4 * NZ.rmin + 0.4 * lam, rem);
+    const pts = pursue(E.hx, E.hy, E.hd, path, { wave });
+    if (!pts.length) return false;
+    const z1 = G_zFirst(c, dir);
+    trkCut(E); E.s1 = trkAdd(E, pts, zTravel(pts, trkAt(E, E.sh)[2], z1));
+    E.v = Math.max(0, E.vm || 0);
+    E.mode = 'go'; E.tm = 0; E.next = then; E.ch = c; E.dir = dir;
+    return true;
+  }
+  function G_zFirst(c, dir) { const G = c.G; return dir > 0 ? G.par : -G.par; }
+  function passPlan(E, final, inside) {   // one committed pass: under (or over) the first wall, across the gap, over (or under) the second
+    const c = E.ch, dir = E.dir, G = c.G, rb = NZ.rb, zA = G_zFirst(c, dir), zB = -zA;
+    const t0 = dir > 0 ? c.a0 - 1.7 * rb : c.b1 + 1.7 * rb, tX = dir > 0 ? c.b1 + 1.7 * rb : c.a0 - 1.7 * rb;
+    const ux = c.ux * dir, uy = c.uy * dir, th = ((E.hx - c.ox) * c.ux + (E.hy - c.oy) * c.uy) * dir;
+    const guide = [[E.hx, E.hy]];
+    if (inside) guide.push(c.mid);   // from inside the counter: onto the chord first, then out through the far wall
+    for (const t of dir > 0 ? [c.a0, c.b1, tX] : [-c.b1, -c.a0, -tX]) if (t > (inside ? (dir > 0 ? (c.a1 + c.b0) / 2 : -(c.a1 + c.b0) / 2) : th) + 2) guide.push(chP(c, t * dir));
+    if (final) {   // the last pass carries on until about half the body is through, bending a little toward attention
+      const ext = Math.max(1.5 * NZ.rmin, 0.45 * E.Lb), [ex, ey] = chP(c, tX);
+      let best = null, bs = -1e9;
+      for (const a of [0, -0.25, 0.25, -0.45, 0.45]) {
+        const ca = Math.cos(a), sa = Math.sin(a), qx = ex + (ux * ca - uy * sa) * ext, qy = ey + (ux * sa + uy * ca) * ext;
+        const cl = -gD(qx, qy), mid = -gD((ex + qx) / 2, (ey + qy) / 2);
+        if (cl < rb + 2 || mid < rb) continue;
+        const s = -Math.abs(a) * 0.6 + 0.4 * ((qx - ex) * (att.x - ex) + (qy - ey) * (att.y - ey)) / (ext * (Math.hypot(att.x - ex, att.y - ey) + 1));
+        if (s > bs) { bs = s; best = [qx, qy]; }
+      }
+      if (best) guide.push(best); else guide.push([ex + ux * 1.2 * NZ.rmin, ey + uy * 1.2 * NZ.rmin]);
+    } else { const [ex, ey] = chP(c, tX); guide.push([ex + ux * 0.8 * NZ.rmin, ey + uy * 0.8 * NZ.rmin]); }
+    const pts = pursue(E.hx, E.hy, E.hd, guide, { la: 0.9 * NZ.rmin });
+    if (!pts.length) return false;
+    const gl0 = dir > 0 ? c.a1 : -c.b0, gl1 = dir > 0 ? c.b0 : -c.a1, gap = gl1 - gl0;
+    const zs = pts.map(p => { const t = ((p[0] - c.ox) * c.ux + (p[1] - c.oy) * c.uy) * dir; return zA + (zB - zA) * ss01(gl0 + 0.25 * gap, gl1 - 0.25 * gap, t); });
+    trkCut(E); E.s0 = E.sh; E.s1 = trkAdd(E, pts, zs);
+    const S = E.s1 - E.s0;
+    // ~2.4 s for the head's pass; a young, short body goes through more slowly
+    E.T = 2.4 * Math.min(1.4, Math.max(0.85, Math.sqrt(S / 110))) * (1 + 1.0 * (1 - Math.min(1, E.Lb / (0.4 * NZ.lmax))));
+    E.mode = 'pass'; E.tm = 0; E.final = final;
+    G.par = -G.par; E.gate = G;
+    return true;
+  }
+  function probePlan(E) {   // the head slides in under the edge of the first wall, waits, and draws back along its own path
+    const c = E.ch, dir = E.dir, rb = NZ.rb;
+    const wl = dir > 0 ? c.a1 - c.a0 : c.b1 - c.b0, dIn = Math.min(1.3 * rb, 0.45 * wl + 0.6 * rb);   // the head goes in under the edge
+    const tIn = dir > 0 ? c.a0 + dIn : c.b1 - dIn, [px, py] = chP(c, tIn);
+    const n = Math.max(2, Math.round(Math.hypot(px - E.hx, py - E.hy) / 2)), pts = [];
+    for (let i = 1; i <= n; i++) pts.push([E.hx + (px - E.hx) * i / n, E.hy + (py - E.hy) * i / n]);
+    const z = G_zFirst(c, dir);
+    trkCut(E); E.s0 = E.sh; E.s1 = trkAdd(E, pts, pts.map(() => z));
+    E.mode = 'probe'; E.tm = 0; E.ph = 0;
+  }
+  function withdrawPlan(E) {   // attention has gone: it pulls itself out forward, tail last, and lies down on the paper
+    const rb = NZ.rb; let best = null, bs = -1e9;
+    for (let k = -4; k <= 4; k++) for (const f of [0.55, 0.8]) {
+      const a = E.hd + k * 0.38, d = Math.max(3 * NZ.rmin, f * E.Lb), qx = E.hx + Math.cos(a) * d, qy = E.hy + Math.sin(a) * d;
+      const cl = -gD(qx, qy); if (cl < rb + 6 || !reachAt(qx, qy)) continue;
+      const s = Math.cos(k * 0.38) + 0.5 * Math.min(cl, 40) / 40 + 0.15 * hash(SB.t * 3.7 + k);
+      if (s > bs) { bs = s; best = [qx, qy]; }
+    }
+    if (!best) { E.mode = 'still'; E.tm = 0; return; }
+    costGrid();
+    let path = astar(E.hx, E.hy, best[0], best[1]);
+    if (!path) path = [[E.hx, E.hy], best];
+    // sometimes it goes in two or three short, decided legs instead of one curve
+    let o = { la: 1.1 * NZ.rmin };
+    if (rnd() < 0.5 && path.length === 2) {
+      const [ax, ay] = path[0], [bx, by] = path[1], l = Math.hypot(bx - ax, by - ay), nx = -(by - ay) / l, ny = (bx - ax) / l, m = rnd() < 0.5 ? 1 : 2, sgn = rnd() < 0.5 ? 1 : -1;
+      const mid = []; for (let i = 1; i <= m; i++) { const u = i / (m + 1), w = (i % 2 ? 1 : -1) * sgn * 0.45 * NZ.rmin; mid.push([ax + (bx - ax) * u + nx * w, ay + (by - ay) * u + ny * w]); }
+      path = [path[0], ...mid, path[1]]; o = { la: 0.55 * NZ.rmin, k: 1.5 };
+    }
+    const pts = pursue(E.hx, E.hy, E.hd, path, o);
+    if (!pts.length) { E.mode = 'still'; E.tm = 0; return; }
+    trkCut(E); E.s0 = E.sh; E.s1 = trkAdd(E, pts, zTravel(pts, trkAt(E, E.sh)[2], 1));
+    E.T = Math.min(3.6, Math.max(2.2, 2.7 * Math.sqrt((E.s1 - E.s0) / 130)));
+    E.v = Math.max(0, E.vm || 0); E.mode = 'wd'; E.tm = 0;
+  }
+  // somewhere it cannot get out of over paper (a counter, or ink that has not gone): out under the nearest wall first
+  function emerge(E) {
+    const G = NZ.g, W = G.gw, H = G.gh, ST = G.ST;
+    const i0 = Math.min(W - 1, Math.max(0, Math.floor((E.hx - G.x0) / ST))), j0 = Math.min(H - 1, Math.max(0, Math.floor((E.hy - G.y0) / ST)));
+    let best = null, bs = 1e18; const R = Math.ceil(0.5 * NZ.capH / ST);
+    for (let j = Math.max(0, j0 - R); j <= Math.min(H - 1, j0 + R); j++) for (let i = Math.max(0, i0 - R); i <= Math.min(W - 1, i0 + R); i++) {
+      if (!G.reach[j * W + i] || -G.D[j * W + i] < NZ.rb + 4) continue;
+      const x = G.x0 + (i + 0.5) * ST, y = G.y0 + (j + 0.5) * ST, d = Math.hypot(x - E.hx, y - E.hy);
+      const sc = d + NZ.rmin * 1.5 * Math.abs(wrapA(Math.atan2(y - E.hy, x - E.hx) - E.hd));
+      if (sc < bs) { bs = sc; best = [x, y]; }
+    }
+    if (!best) return false;
+    const a = Math.atan2(best[1] - E.hy, best[0] - E.hx), out = [best[0] + Math.cos(a) * NZ.rmin, best[1] + Math.sin(a) * NZ.rmin];
+    const pts = pursue(E.hx, E.hy, E.hd, [[E.hx, E.hy], best, out], {});
+    if (!pts.length) return false;
+    trkCut(E); E.s1 = trkAdd(E, pts, zTravel(pts, trkAt(E, E.sh)[2], 1));
+    E.v = Math.max(0, E.vm || 0); E.mode = 'go'; E.tm = 0; E.next = 'decide'; E.gate = null; E.ch = null;
+    return true;
+  }
+  // a chord through the same gate beside this one, far enough that the way back does not lie on the way in
+  function altChord(c) {
+    let best = null, bd = 1e9;
+    for (const o of c.G.chords) {
+      if (o === c || Math.abs(o.ux * c.ux + o.uy * c.uy) < 0.9 || !wallsOk(o)) continue;
+      const d = Math.abs((o.mid[0] - c.mid[0]) * c.uy - (o.mid[1] - c.mid[1]) * c.ux);
+      if (d >= 2.2 * NZ.rb && d < bd) { bd = d; best = o; }
+    }
+    return best;
+  }
+  // between stitches: the head comes round in one lobe beside the wall it just crossed and lines up for the way back
+  function stitchTurn(E, c, dir) {
+    const r = rimOf(c, dir), Rm = NZ.rmin, ux = Math.cos(E.hd), uy = Math.sin(E.hd);
+    let sx = -uy, sy = ux;   // turn toward the next chord's side, or toward attention when it is the same chord
+    const off = (r.rim[0] - E.hx) * sx + (r.rim[1] - E.hy) * sy;
+    if (Math.abs(off) > 0.3 * NZ.rb) { if (off < 0) { sx = -sx; sy = -sy; } }
+    else if ((att.x - E.hx) * sx + (att.y - E.hy) * sy < 0) { sx = -sx; sy = -sy; }
+    const a = Math.abs(off), ahead = (E.hx - r.rim[0]) * ux + (E.hy - r.rim[1]) * uy;   // how far out past the next rim the head is
+    const p1 = [E.hx + ux * 0.8 * Rm + sx * 0.2 * a, E.hy + uy * 0.8 * Rm + sy * 0.2 * a];
+    const p2 = [E.hx + ux * 1.1 * Rm + sx * (0.5 * a + 0.5 * Rm), E.hy + uy * 1.1 * Rm + sy * (0.5 * a + 0.5 * Rm)];
+    const p3 = [r.rim[0] + ux * Math.max(1.2 * Rm, ahead) + sx * 0, r.rim[1] + uy * Math.max(1.2 * Rm, ahead)];
+    p3[0] = r.rim[0] - Math.cos(r.hd) * Math.max(1.2 * Rm, ahead); p3[1] = r.rim[1] - Math.sin(r.hd) * Math.max(1.2 * Rm, ahead);
+    for (const q of [p1, p2, p3]) if (-gD(q[0], q[1]) < NZ.rb + 1) return false;
+    const pts = pursue(E.hx, E.hy, E.hd, [[E.hx, E.hy], p1, p2, p3, r.rim], { la: 0.9 * Rm });
+    if (!pts.length) return false;
+    let turned = 0; for (let i = 2; i < pts.length; i++) turned += Math.abs(wrapA(Math.atan2(pts[i][1] - pts[i - 1][1], pts[i][0] - pts[i - 1][0]) - Math.atan2(pts[i - 1][1] - pts[i - 2][1], pts[i - 1][0] - pts[i - 2][0])));
+    if (turned > 1.45 * Math.PI) return false;   // it would have to circle: plan it properly instead
+    trkCut(E); E.s1 = trkAdd(E, pts, zTravel(pts, trkAt(E, E.sh)[2], G_zFirst(c, dir)));
+    E.v = Math.max(0, E.vm || 0); E.mode = 'go'; E.tm = 0; E.next = 'rim'; E.ch = c; E.dir = dir;
+    return true;
+  }
+  function decide(E, skip) {
+    if (!SB.act) { withdrawPlan(E); return; }
+    {
+      // already standing in a gate's gap (born in a counter, or in the bay between two strokes): the way out is the
+      // first stitch, through the wall ahead
+      let best = null, bu = 0;
+      const see = (x, y) => { const l = Math.hypot(x - E.hx, y - E.hy), m = Math.ceil(l / 2); for (let k = 1; k <= m; k++) if (k * 2 > 1.5 * NZ.rb && inkAt(E.hx + (x - E.hx) * k / m, E.hy + (y - E.hy) * k / m, -0.4 * NZ.rb)) return false; return true; };
+      for (const G of NZ.gates) { if (G === skip) continue; const [u] = gateUtil(G, E); for (const c of G.chords) {
+        const t = (E.hx - c.ox) * c.ux + (E.hy - c.oy) * c.uy, pd = Math.abs((E.hx - c.ox) * c.uy - (E.hy - c.oy) * c.ux);
+        if (u > bu && t > c.a1 + 0.5 * NZ.rb && t < c.b0 - 0.5 * NZ.rb && pd < 0.3 * NZ.capH && wallsOk(c) && see(...c.mid)) { bu = u; best = c; }
+      } }
+      const all = bestGate(E, skip);
+      if (best && (!reachAt(E.hx, E.hy) || !all || bu > 0.7 * all.u)) {
+        const dir = Math.cos(E.hd) * best.ux + Math.sin(E.hd) * best.uy >= 0 ? 1 : -1;
+        if (E.gate && E.gate !== best.G) E.gate.tUsed = SB.t;
+        E.gate = best.G; E.ch = best; E.dir = dir; E.st = 0; E.nSt = rnd() < 0.5 ? 3 : 4;   // the way out counts as a half stitch
+        if (passPlan(E, !altChord(best), true)) return;
+      }
+    }
+    const b = bestGate(E, skip);
+    if (!b) { if (reachAt(E.hx, E.hy) || !emerge(E)) { E.mode = 'rest'; E.tm = 0; } return; }
+    b.c.G = b.G;
+    // which way through: arrive on the side nearer the head, leave toward attention
+    let bd = 1, bsc = 1e18, br = null;
+    costGrid();
+    for (const dir of [1, -1]) {
+      const rt = routeTo(E, b.c, dir); if (!rt) continue;
+      const ux = b.c.ux * dir, uy = b.c.uy * dir, toward = (ux * (att.x - b.G.mid[0]) + uy * (att.y - b.G.mid[1]));
+      const sc = rt.cost - 0.3 * toward;
+      if (sc < bsc) { bsc = sc; bd = dir; br = rt; }
+    }
+    if (E.gate && E.gate !== b.G) E.gate.tUsed = SB.t;
+    E.gate = b.G; E.st = 0; E.nSt = rnd() < 0.55 ? 2 : 3; E.u = b.u;
+    if (!goTo(E, b.c, bd, 'rim', br) && !emerge(E)) { E.mode = 'rest'; E.tm = 0; }
+  }
+  // speed for travel: accelerates to a slow cruise (about a quarter of a body length a second), arrives decelerating
+  function cruise(E, h, rem) {
+    const vc = Math.max(26, Math.min(64, 18 + 0.3 * E.Lb)), Sd = Math.max(12, 0.75 * vc);
+    const vt = Math.max(1.2, vc * Math.pow(Math.min(1, rem / Sd), 0.5));
+    E.v = vt > E.v ? Math.min(vt, E.v + h * vc / 0.7) : vt;
+    return E.v;
+  }
+  const mj = u => { u = Math.max(0, Math.min(1, u)); return u * u * u * (10 + u * (-15 + 6 * u)); };
+  function needleStep(E, h, t) {
+    eelSize(E);
+    E.tm += h;
+    if (busy || !NZ.g) { E.v = 0; return; }
+    const here = !!SB.act;
+    E.chk -= h;
+    switch (E.mode) {
+      case 'born': if (E.tm > 0.5) decide(E); break;
+      case 'go': {
+        const rem = E.s1 - E.sh;
+        E.sh = Math.min(E.s1, E.sh + cruise(E, h, rem) * h);
+        if (E.s1 - E.sh < 0.3) {
+          E.sh = E.s1; E.v = 0; E.tm = 0;
+          if (E.next === 'decide') { E.mode = 'still'; E.chk = 0; }
+          else { E.mode = 'rim'; E.wait = 0.08 + 0.12 * rnd(); }   // never parks: barely a beat at the rim
+          break;
+        }
+        if (!here && E.tm > 0.6) { withdrawPlan(E); break; }
+        if (E.chk <= 0 && E.tm > 1.5 && E.gate && reachAt(E.hx, E.hy)) {   // (never re-plans from under a letter)   // a better gate has to beat this one clearly before it changes its mind
+          E.chk = 0.5; const b = bestGate(E), [uc] = gateUtil(E.gate, E);
+          if (b && b.G !== E.gate && b.u > 1.3 * uc) decide(E);
+        }
+        break;
+      }
+      case 'rim':
+        if (!here) { withdrawPlan(E); break; }
+        if (!wallsOk(E.ch)) { decide(E, E.gate); break; }
+        if (E.tm > E.wait) {
+          if (E.st === 0 && G_zFirst(E.ch, E.dir) < 0 && rnd() < 0.15 && !E.probed) { E.probed = true; probePlan(E); }
+          else { E.probed = false; passPlan(E, E.st + 1 >= E.nSt || !altChord(E.ch)); }
+        }
+        break;
+      case 'probe': {
+        // creep in (1.9 s), hold (0.9 s), draw back to the rim (1.7 s), wait (0.5 s)
+        const S = E.s1 - E.s0, T1 = 1.6, T2 = T1 + 0.4, T3 = T2 + 1.3, T4 = T3 + 0.1;
+        if (E.tm < T1) E.sh = E.s0 + S * mj(E.tm / T1);
+        else if (E.tm < T2) E.sh = E.s1;
+        else if (E.tm < T3) E.sh = E.s1 - S * mj((E.tm - T2) / (T3 - T2));
+        else E.sh = E.s0;
+        if (E.tm >= T4) {
+          if (!here) { withdrawPlan(E); break; }
+          if (rnd() < 0.6 && wallsOk(E.ch)) { E.mode = 'rim'; E.tm = 0; E.wait = 0.1; }
+          else { E.gate.tUsed = SB.t; decide(E, E.gate); }
+        }
+        break;
+      }
+      case 'pass': {
+        E.sh = E.s0 + (E.s1 - E.s0) * mj(E.tm / E.T);
+        if (E.tm >= E.T) {
+          E.sh = E.s1; E.st++; E.tm = 0;
+          if (!here) { E.mode = 'hold'; E.wait = 0.5; break; }
+          E.mode = E.final ? 'rest' : 'hold'; E.wait = 0.12 + 0.1 * rnd();
+        }
+        break;
+      }
+      case 'hold':   // the head is out; a beat before it turns for the next stitch
+        if (E.tm < E.wait) break;
+        if (!here) { withdrawPlan(E); break; }
+        {
+          const b = bestGate(E), [uc, cc] = gateUtil(E.gate, E);
+          if (!cc || (b && b.G !== E.gate && b.u > 1.3 * uc)) { decide(E); break; }
+          // next stitch: back through the same gate the other way, on a chord beside the last one
+          const c = altChord(E.ch);
+          if (!c) { E.mode = 'rest'; E.tm = 0; break; }
+          if (!stitchTurn(E, c, -E.dir) && !goTo(E, c, -E.dir, 'rim')) { E.mode = 'rest'; E.tm = 0; }
+        }
+        break;
+      case 'rest': case 'still':
+        if (!here) { if (E.mode === 'rest') withdrawPlan(E); break; }
+        if (E.chk <= 0) {
+          E.chk = 0.15;
+          if (E.mode === 'still' || !E.gate) { if (E.tm > 0.15) decide(E); break; }
+          const [uc, cc] = gateUtil(E.gate, E), b = bestGate(E, E.gate);
+          if (!cc || (E.tm > 0.3 && b && b.u > 1.3 * uc && b.u > 0.08)) decide(E, cc ? null : E.gate);
+          // a long, still wait; then, if attention is still here, it goes and sews somewhere close by
+          else if (E.tm > (E.restFor || (E.restFor = 0.3 + 0.3 * rnd()))) { E.restFor = 0; E.gate.tUsed = SB.t; decide(E, E.gate); }   // never stationary: on to the next gate
+        }
+        break;
+      case 'wd': {
+        // point to point in about 2.7 s, picking up from whatever speed it had
+        const rem = E.s1 - E.sh, vc = 1.5 * (E.s1 - E.s0) / E.T, Sd = 0.45 * (E.s1 - E.s0);
+        const vt = Math.max(1.2, vc * Math.pow(Math.min(1, rem / Sd), 0.5));
+        E.v = vt > E.v ? Math.min(vt, E.v + h * vc / 0.6) : vt;
+        E.sh = Math.min(E.s1, E.sh + E.v * h);
+        if (E.s1 - E.sh < 0.3) { E.sh = E.s1; E.mode = 'still'; E.tm = 0; E.gate = null; }
+        else if (here && E.tm > 1.0 && reachAt(E.hx, E.hy)) decide(E);
+        break;
+      }
+    }
+    const [hx, hy, , hd] = trkAt(E, E.sh);
+    E.hx = hx; E.hy = hy; E.hd = hd;
+    // the neck: only when the body is still does the head turn to look at the pointer, at most ~40 degrees
+    let nt = 0;
+    const still = E.mode === 'rest' || E.mode === 'rim' || E.mode === 'still' || E.mode === 'hold';
+    if (E.mode === 'probe' && E.tm < 2.8) nt = 0.12 * Math.sin(E.tm * 2.4) * (1 - ss01(1.2, 2.8, E.tm));
+    else if (still && att.on && E.tm > 0.25) {
+      // it looks where the pointer stopped, not where it is going: the target only moves once it has been still a moment
+      const sp = Math.hypot(att.vx, att.vy); E.stillT = sp < 40 ? (E.stillT || 0) + h : 0;
+      if (E.stillT > 0.35 || E.lx === undefined) { E.lx = att.x; E.ly = att.y; }
+      const dx = E.lx - E.hx, dy = E.ly - E.hy;
+      if (dx * dx + dy * dy > 30 * 30) nt = Math.max(-0.7, Math.min(0.7, wrapA(Math.atan2(dy, dx) - E.hd)));
+      // it does not swing its head into ink
+      const a = E.hd + nt, sl = 0.22 * E.Lb; if (inkAt(E.hx + Math.cos(a) * 0.4 * sl, E.hy + Math.sin(a) * 0.4 * sl, -E.Rm)) nt *= 0.3;
+    }
+    const w = 3.2; E.neckV += (-2 * w * E.neckV - w * w * (E.neck - nt)) * h; E.neck += E.neckV * h;
+    E.hxP = E.hx; E.hyP = E.hy;
+    E.vm = h > 0 ? (E.sh - (E.shP === undefined ? E.sh : E.shP)) / h : 0; E.shP = E.sh;
+    trkTrim(E);
+  }
+  function eelNodes(E, t) {
+    const N = NODES, Lb = E.Lb, nodes = [], seg = Lb / (N - 1), uN = 0.22;
+    for (let i = 0; i < N; i++) {
+      const u = i / (N - 1), [x, y, z, a] = trkAt(E, E.sh - u * Lb);
+      // blunt head, then a long, even taper to a fine tail
+      const prof = Math.sqrt(Math.sin(Math.PI / 2 * Math.min(1, (u + 0.05) / 0.14))) * (1 - 0.78 * Math.pow(u, 1.4));
+      nodes.push([x, y, Math.max(0.6, E.Rm * prof), 0, 0, z, a]);
+    }
+    // the neck bends toward where it is looking, segment lengths kept
+    if (Math.abs(E.neck) > 1e-3) {
+      const k = Math.max(1, Math.round(uN * (N - 1))), o = nodes.map(p => [p[0], p[1]]);
+      for (let i = k - 1; i >= 0; i--) {
+        const u = i / (N - 1), w = Math.pow(1 - u / uN, 1.6), a = Math.atan2(o[i][1] - o[i + 1][1], o[i][0] - o[i + 1][0]) + E.neck * w;
+        nodes[i][0] = nodes[i + 1][0] + Math.cos(a) * seg; nodes[i][1] = nodes[i + 1][1] + Math.sin(a) * seg;
+      }
+    }
+    const pv = E.nodes, fdt = Math.max(1e-3, t - (E.tN || t - 1 / 60));
+    for (let i = 0; i < N; i++) { const p = pv[i]; nodes[i][3] = p ? (nodes[i][0] - p[0]) / fdt : 0; nodes[i][4] = p ? (nodes[i][1] - p[1]) / fdt : 0; }
+    // which nodes can be seen (not under a stroke): a stream only joins the body where it shows
+    for (const p of nodes) p[7] = p[5] > -0.2 || !inkAt(p[0], p[1], -0.4 * p[2]);
+    E.tN = t;
+    E.nodes = nodes;
+  }
+  // ---- the look: a twisted column of liquid ribbons (drawn in tangle()) ----
+  // Two or three ribbons of glossy black liquid (two on phones) twist round the track (the axis) over a dark spine. The
+  // coil opens as a funnel, narrow at the head and wide toward the tail, and the whole column snakes slowly (precession).
+  // Spin has inertia: it spins up into the vortex while it is attended and decays smoothly once it settles; travelling,
+  // it also screws forward (its thread held still on the page while the body slides through it). On open paper it opens
+  // wide; where it must pass ink it pinches into one tight twist, and blows back open behind. Both ends close onto the
+  // axis into one rounded cap. A short body (newborn, or shrinking away) is a slim tight twist.
+  const TG = { tubes: [], seq: 0 };
+  const funOf = u => 0.6 + 0.4 * Math.min(1, Math.max(0, u));   // the funnel: open radius along the body, head to tail
+  function tangleStep(E, dt) {
+    const nd = E.nodes, N = nd.length; if (!N) return;
+    // a body only a few beads long is drawn small, so it grows in from a seed rather than appearing whole
+    const rb = NZ.rb, ps = 0.3 + 0.7 * ss01(0, 1, E.Lb / (6 * CFG.bead * rb)), Ko = CFG.bead * rb * ps, Kw = CFG.beadWall * rb * ps, f = Math.max(0, E.mL) / NZ.mref;
+    E.tws = E.tws || 0; E.twv = E.twv || 0; E.wph = E.wph || 0; E.om = E.om === undefined ? CFG.omLo : E.om;
+    E.tsh = E.tsh === undefined ? E.sh : E.tsh;
+    const v = dt > 0 ? (E.sh - E.tsh) / dt : 0; E.tsh = E.sh;
+    E.tv = (E.tv || 0) + (v - (E.tv || 0)) * (1 - Math.exp(-dt * 6));
+    // strands: an outer and an inner one to start, more as it holds more ink (outer, inner, outer, inner); a new one feeds
+    // in from the tail, one that goes withdraws out of it. Phones: two outer strands
+    const nOf = x => Math.min(CFG.strands, 2 + (x > 0.12 ? 1 : 0));
+    let nT = nOf(f);
+    const live = TG.tubes.filter(T => !T.out);
+    if (nT < live.length && nOf(f + 0.08) >= live.length) nT = live.length;
+    const mk = (s0, feed) => { const id = TG.seq++, inn = false; return { id, inn, b: inn ? Math.PI / 2 : id % 4 ? Math.PI : 0, bv: 0, s0, feed }; };
+    if (!TG.tubes.length) { for (let k = 0; k < nT; k++) TG.tubes.push(mk(0, 0)); }
+    else if (live.length < nT) TG.tubes.push(mk(E.Lb, 1));
+    else if (live.length > nT) live[live.length - 1].out = 1;
+    const al = TG.tubes.filter(T => !T.out), n = Math.max(2, al.length);
+    for (const inn of [false, true]) {   // within each role the strands spread evenly round the axis
+      const g = al.filter(T => T.inn === inn);
+      g.forEach((T, j) => { if (!j) return; const d = wrapA(g[0].b + 2 * Math.PI * j / g.length - T.b), w = 4; T.bv += (-2 * w * T.bv + w * w * d) * dt; T.b += T.bv * dt; });
+    }
+    for (const T of TG.tubes) { if (T.out) T.s0 += dt * 90; else if (T.feed) { T.s0 = Math.max(0, T.s0 - dt * 80); if (T.s0 <= 0) T.feed = 0; } }
+    TG.tubes = TG.tubes.filter(T => !(T.out && T.s0 > E.Lb));
+    // spin with inertia: up into the vortex while attended, a smooth decay once it settles
+    const attended = att.on && E.mode !== 'wd' && E.mode !== 'still';
+    const omT = attended ? CFG.omHi : CFG.omLo;
+    E.om += (omT - E.om) * (1 - Math.exp(-dt / (omT > E.om ? CFG.tauUp : CFG.tauDn)));
+    // coil radius: wide open on paper (a funnel); where it must pass ink it squeezes to the wall radius
+    // a short body (newborn, or shrinking away) is a slim tight twist; it opens into the funnel as it lengthens
+    const lenF = 0.4 + 0.6 * ss01(3, 11, E.Lb / (CFG.open * Ko));
+    const Aopen = CFG.open * Ko * lenF, Aw = Math.min(CFG.wall * rb, 0.9 * Aopen);
+    const pmin = (COARSE ? 5 : 6) * Ko, pa = COARSE ? 3.2 : 4.5, pb = (COARSE ? 3 : 5) * Ko;
+    const Pof = A => Math.max(pmin, pa * A + pb);
+    const Lb = Math.max(E.Lb, 1), sN = new Array(N);
+    for (let i = 0; i < N; i++) sN[i] = i ? sN[i - 1] + Math.hypot(nd[i][0] - nd[i - 1][0], nd[i][1] - nd[i - 1][1]) : 0;
+    const tg = new Array(N);
+    for (let i = 0; i < N; i++) {
+      const p = nd[i], a = nd[Math.max(0, i - 1)], b = nd[Math.min(N - 1, i + 1)], Ao = Aopen * funOf(sN[i] / Lb);
+      let tx = b[0] - a[0], ty = b[1] - a[1]; const tl = Math.hypot(tx, ty) || 1; tx /= tl; ty /= tl;
+      // under the ink as it is now, or changing depth: squeezed through
+      if (inkAt(p[0], p[1], -0.2 * Kw)) { tg[i] = Aw; continue; }
+      // changing depth beside ink (a knot crossing): squeezed too. Beside ink that has dissolved there is nothing to cross
+      if (Math.abs(p[5]) < 0.9) { let near = false; const rr = 1.2 * (Ao + Ko); for (let k = 0; k < 8 && !near; k++) near = inkAt(p[0] + rr * Math.cos(k * 0.785), p[1] + rr * Math.sin(k * 0.785), 0); if (near) { tg[i] = Aw; continue; } }
+      // on paper: as open as the nearest ink across the axis allows
+      let hd = 1e9;
+      for (let k = 1; k <= 4 && hd > 1e8; k++) { const d = k / 4 * (Ao + Ko); for (const sg of [-1, 1]) if (inkAt(p[0] - ty * sg * d, p[1] + tx * sg * d, 0)) hd = Math.min(hd, d); }
+      tg[i] = hd > 1e8 ? Ao : Math.max(Aw, Math.min(Ao, hd - Ko));
+      // in a tight curl the coil closes to fit the bend, so the tail never fills the curl as a cloud of beads
+      const ux = p[0] - a[0], uy = p[1] - a[1], vx = b[0] - p[0], vy = b[1] - p[1], la = Math.hypot(ux, uy), lb = Math.hypot(vx, vy);
+      if (la > 1e-3 && lb > 1e-3) {
+        const turn = Math.acos(Math.max(-1, Math.min(1, (ux * vx + uy * vy) / (la * lb)))), kap = turn / (0.5 * (la + lb));
+        if (kap > 1e-4) tg[i] = Math.max(Aw, Math.min(tg[i], 0.4 / kap));
+      }
+    }
+    for (let r = 0; r < 2; r++) {   // along the body the radius changes no faster than a gentle slope
+      for (let i = 1; i < N; i++) tg[i] = Math.min(tg[i], tg[i - 1] + 0.45 * (sN[i] - sN[i - 1]));
+      for (let i = N - 2; i >= 0; i--) tg[i] = Math.min(tg[i], tg[i + 1] + 0.45 * (sN[i + 1] - sN[i]));
+    }
+    // it squeezes fast and blows back open fast behind a wall
+    E.Ar = E.Ar && E.Ar.length === N ? E.Ar : tg.slice();
+    for (let i = 0; i < N; i++) { const k = tg[i] < E.Ar[i] ? 12 : 8; E.Ar[i] += (tg[i] - E.Ar[i]) * (1 - Math.exp(-dt * k)); }
+    // the nose and tail close onto the axis along an ellipse
+    const noseK = COARSE ? 3 : 4.5;
+    const Ln = Math.min(Math.max(noseK * Ko, 1.08 * Aopen), 0.3 * Lb), LnT = Math.min(Math.max(noseK * Ko, 1.8 * Aopen), 0.3 * Lb);
+    const ell = x => { const u = Math.min(1, Math.max(0, x) / Ln), w = Math.min(1, Math.max(0, Lb - x) / LnT); return Math.sqrt(Math.max(0, 1 - (1 - u) * (1 - u))) * Math.sqrt(Math.max(0, 1 - (1 - w) * (1 - w))); };
+    // per node: bead radius (squeezed with the coil), twist phase, and the bead slot phase: the outer strand's own length
+    // in bead diameters, integrated in small steps (the ends close steeply)
+    let th = 0, ph = 0;
+    for (let i = 0; i < N; i++) {
+      const p = nd[i], s = sN[i], A = E.Ar[i], Ao = Aopen * funOf(s / Lb), om = 2 * Math.PI / Pof(A);
+      const K = Kw + (Ko - Kw) * Math.min(1, Math.max(0, (A - Aw) / Math.max(1e-3, Ao - Aw)));
+      if (i) {
+        const sP = sN[i - 1], ds = s - sP, A0 = E.Ar[i - 1], K0 = nd[i - 1][8], m = 6;
+        let Ap = A0 * ell(sP);
+        for (let k = 1; k <= m; k++) { const x = sP + ds * k / m, Ak = (A0 + (A - A0) * k / m) * ell(x), Kk = K0 + (K - K0) * (k - 0.5) / m; ph += Math.sqrt((ds / m) ** 2 + (Ak - Ap) ** 2 + (0.5 * (Ak + Ap) * om * ds / m) ** 2) / (2 * Kk); Ap = Ak; }
+        th += ds * om;
+      }
+      p[8] = K; p[9] = A * ell(s); p[10] = th;   // (for the particles: the coil's open radius and twist here)
+      eel2U.set([s, A, ph, th], i * 4);
+    }
+    // spin: the vortex (twv, scaled per role in the shader) plus the screw (tws)
+    E.twv -= dt * E.om;
+    E.tws -= dt * 2 * Math.PI / Pof(Aopen) * E.tv;
+    E.wph += dt * (1.1 + 0.12 * E.om);   // precession: the column snakes, a little faster when it spins hard
+    let ki = 0;
+    for (const T of TG.tubes) { if (ki >= 6) break; tubeU.set([wrapA(T.b) + Math.PI + 8 * (T.id % 64), T.s0, 0, T.inn ? CFG.rhoIn : 1], ki * 4); ki++; }
+    E.fade = E.fade === undefined ? 1 : E.fade;
+    tgU.set([ki, SB.t % 480, CFG.ribW, E.tws, CFG.ribT, CFG.coreR, CFG.vari, Ln, Aw, Aopen, Ko, E.Lb, E.twv % (2 * Math.PI * 4), CFG.wob * Ko, E.wph % (2 * Math.PI * 64), E.om, LnT, CFG.envK, CFG.fling, Math.max(0, E.fade) * ss01(0.4, 2.5, E.Lb / (CFG.bead * rb)), CFG.flingP, CFG.hair, 0, 0]);   // (a seed fades in and out)
+    E.grow = 1.2 * Aopen + Ko + CFG.wob * Ko + CFG.fling * Ko + 4;
+  }
+  // ---- the particles ----
+  // Each carries a share of ink. It is born small on the edge the front has just passed (or on the creature's tail), takes
+  // up the shared swirl, a curl-noise flow, so that the stream moves as one, and is drawn in, on a fixed clock, to where it
+  // is going: a point on the turning helix of the creature, or the spot of ink the receding front will rebuild as it
+  // lands. Every particle has a fixed lifetime and a home: none lingers
+  function curl(x, y, t) {
+    const U = nameU(), s = 1 / (CFG.swirlL * U), X = x * s, Y = y * s, h = 0.04, v = CFG.swirl * U / (2 * h);
+    const psi = (X, Y) => vn(X + 0.13 * t, Y - 0.09 * t) + 0.45 * vn(2.1 * X - 0.11 * t + 5.2, 2.1 * Y + 0.07 * t - 1.7);
+    return [(psi(X, Y + h) - psi(X, Y - h)) * v, -(psi(X + h, Y) - psi(X - h, Y)) * v];
+  }
+  // a point on the creature: arc fraction ub along the body (moved to the nearest stretch that is not under a stroke), on
+  // the helix at strand angle beta, turning with it
+  function bodyPt(E, ub, beta) {
+    const nd = E.nodes, N = nd.length;
+    let f = ub * (N - 1), i = Math.min(N - 2, Math.max(0, Math.floor(f)));
+    if (!nd[i][7]) { for (let o = 1; o < N; o++) { if (i - o >= 0 && nd[i - o][7]) { i -= o; f = i; break; } if (i + o < N - 1 && nd[i + o][7]) { i += o; f = i; break; } } }
+    const a = nd[i], b = nd[i + 1], u = Math.min(1, Math.max(0, f - i));
+    let tx = b[0] - a[0], ty = b[1] - a[1]; const tl = Math.hypot(tx, ty); if (tl > 1e-4) { tx /= tl; ty /= tl; } else { tx = Math.cos(E.hd); ty = Math.sin(E.hd); }
+    const A = (a[9] || 0) + ((b[9] || 0) - (a[9] || 0)) * u, th = (a[10] || 0) + ((b[10] || 0) - (a[10] || 0)) * u;
+    const l = A * Math.cos(th + beta + (E.tws || 0) + (E.twv || 0));
+    return [a[0] + (b[0] - a[0]) * u - ty * l, a[1] + (b[1] - a[1]) * u + tx * l, tx, ty];
+  }
+  const pRad = U => Math.max(0.9, U * (CFG.pR + CFG.pRv * (2 * rnd() - 1)));
+  function cellXY(d, i) { const z = d.g.dz, k = d.ord[i]; return [k, L.box[0] + z.X0 + k % z.w + 0.5 + rnd() - 0.5, L.box[1] + z.Y0 + ((k / z.w) | 0) + 0.5 + rnd() - 0.5]; }
+  // where on the helix a particle goes: a slowly wandering point, so particles born one after another land side by side
+  // and the stream reads as ribbons rather than scattered dots
+  function ribbon() {
+    const t = SB.t;
+    return { ub: Math.min(1, 0.62 + 0.3 * Math.sin(t * 0.9) * Math.cos(t * 0.37) + 0.08 * (rnd() - 0.5)), beta: 2.2 * t + 0.5 * (rnd() - 0.5) };
+  }
+  function spawnOut(d, i, rib) {
+    const U = nameU(), [k, x, y] = cellXY(d, i), e = d.e, W = d.g.dz.w;
+    let gx = e[k + 1] - e[k - 1], gy = e[k + W] - e[k - W]; const gl_ = Math.hypot(gx, gy) || 1; gx /= gl_; gy /= gl_;
+    // it peels back off the edge into the bite, a little to one side, then the flow takes it
+    const v0 = CFG.kick * U * (0.85 + 0.3 * rnd()), tw = (rnd() - 0.5) * 0.5, E = SB.eel;
+    let T = CFG.tOut;
+    if (E && E.nodes.length) { const m = E.nodes[E.nodes.length >> 1]; T += Math.hypot(m[0] - x, m[1] - y) / CFG.vOut; }
+    PT.list.push({ k: 0, d, sh: d.sh, t0: SB.t - rnd() / 60, T: T * (0.95 + 0.1 * rnd()), r0: pRad(U), fx: x, fy: y, fvx: (-gx - gy * tw) * v0, fvy: (-gy + gx * tw) * v0,
+                   x, y, vx: 0, vy: 0, tx: null, ty: null, ...(rib || ribbon()) });
+  }
+  function spawnBack(d, i, rib) {
+    const E = SB.eel; if (!E || E.nodes.length < 2) return;
+    const U = nameU(), [, x, y] = cellXY(d, i), q = bodyPt(E, 0.8 + 0.2 * (rib ? 0.5 : rnd()), rib ? rib.beta : rnd() * 6.2832);
+    // it pinches off the tail, out the back, then the flow carries it home
+    const v0 = CFG.kick * U * (0.8 + 0.8 * rnd()), tw = (rnd() - 0.5) * 1.2;
+    PT.list.push({ k: 1, d, sh: d.sh, t0: SB.t - rnd() / 60, T: CFG.tBack, r0: pRad(U), fx: q[0], fy: q[1], fvx: (q[2] - q[3] * tw) * v0, fvy: (q[3] + q[2] * tw) * v0,
+                   x: q[0], y: q[1], vx: 0, vy: 0, tx: x, ty: y });
+  }
+  // the ink between two front positions leaves (or comes home) as particles, one per share. Most come off at a few
+  // nozzles that ride along the front, so particles born one after another follow one another: liquid threads that
+  // bead up and break, each landing on one turning point of the helix. The rest come off anywhere on the edge, as dust
+  function emit(d, Ra, Rb, back) {
+    const i0 = lbE(d, Ra), i1 = lbE(d, Rb); if (i1 <= i0) return;
+    d.acc += d.cw[i1] - d.cw[i0];
+    if (!d.noz) d.noz = [];
+    const z = d.g.dz, pos = i => { const k = d.ord[i]; return [z.X0 + k % z.w, z.Y0 + ((k / z.w) | 0)]; };
+    while (d.acc >= d.sh) {
+      d.acc -= d.sh;
+      if (PT.list.length >= CFG.maxParts) continue;
+      let i = i0 + Math.floor(rnd() * (i1 - i0)), rib = null;
+      if (rnd() < CFG.streamFrac) {
+        d.nzI = ((d.nzI || 0) + 1) % CFG.streams;
+        let N = d.noz[d.nzI];
+        if (!N || SB.t - N.t0 > N.life) { const [x, y] = pos(i); N = d.noz[d.nzI] = { x, y, t0: SB.t, life: 0.7 + 0.9 * rnd(), ...ribbon() }; }
+        let bd = 1e18;
+        for (let k = 0, m = Math.min(24, i1 - i0); k < m; k++) { const j = i0 + Math.floor(rnd() * (i1 - i0)), [x, y] = pos(j), q = (x - N.x) ** 2 + (y - N.y) ** 2; if (q < bd) { bd = q; i = j; } }
+        const [x, y] = pos(i); N.x = x; N.y = y;   // the nozzle rides the front
+        rib = { ub: N.ub, beta: N.beta };
+      }
+      const n0 = PT.list.length;
+      (back ? spawnBack : spawnOut)(d, i, rib);
+      // a stream's particles are joined to the one before by a thin neck while they are close: a liquid thread
+      if (rib && PT.list.length > n0) { const N = d.noz[d.nzI], p = PT.list[n0]; if (N.last && !N.last.dead && N.last.k === p.k) p.prev = N.last; N.last = p; }
+    }
+  }
+  // a letter touched again while it rebuilds: what is still flying home turns round, from where it is, for the creature
+  function turnBack(d) {
+    for (const p of PT.list) if (p.d === d && p.k === 1) {
+      p.k = 0; p.fx = p.x; p.fy = p.y; p.fvx = p.vx; p.fvy = p.vy; p.t0 = SB.t; p.T = CFG.tOut; p.tx = p.x; p.ty = p.y; Object.assign(p, ribbon());
+    }
+    d.RL = d.R; d.hist = []; d.acc = 0;
+  }
+  function partStep(dt) {
+    const E = SB.eel, t = SB.t, a = 1 - Math.exp(-dt / CFG.tauV), b = 1 - Math.exp(-dt / 0.06);
+    let dead = false;
+    for (const p of PT.list) {
+      const age = t - p.t0, u = Math.min(1, Math.max(0, age / p.T));
+      const [cx, cy] = curl(p.fx, p.fy, t);
+      p.fvx += (cx - p.fvx) * a; p.fvy += (cy - p.fvy) * a; p.fx += p.fvx * dt; p.fy += p.fvy * dt;
+      if (p.k === 0) {
+        if (E && E.nodes.length > 1) { const q = bodyPt(E, p.ub, p.beta); if (p.tx === null) { p.tx = q[0]; p.ty = q[1]; } else { p.tx += (q[0] - p.tx) * b; p.ty += (q[1] - p.ty) * b; } }
+        else if (p.tx === null) { p.tx = p.fx; p.ty = p.fy; }
+      }
+      // drawn in on its clock: sucked into the creature (arriving still moving), set down gently on the letter
+      const w = p.k === 0 ? u * u * (2.5 - 1.5 * u) : q5(u);
+      const [x, y] = keepIn(p.fx + (p.tx - p.fx) * w, p.fy + (p.ty - p.fy) * w);
+      if (dt > 0) { p.vx = (x - p.x) / dt; p.vy = (y - p.y) / dt; }
+      p.x = x; p.y = y;
+      if (age >= p.T) { p.dead = true; dead = true; }
+    }
+    if (dead) PT.list = PT.list.filter(p => !p.dead);
+  }
+  // point sprites (x, y, radius, channel 5, tail): each grows as it is born and shrinks into where it lands
+  function partSprites() {
+    let n = 0; const B = PT.buf, t = SB.t;
+    for (const p of PT.list) {
+      const age = t - p.t0, u = Math.min(1, age / p.T);
+      let r = p.r0 * q5(Math.min(1, Math.max(0, age / 0.14))) * (1 - ss01(p.k === 0 ? 0.8 : 0.86, 1, u)) * PT.fade;
+      if (r < 0.15) continue;
+      let sx = p.vx * CFG.streak, sy = p.vy * CFG.streak;
+      const sl = Math.hypot(sx, sy), mx = r * 2.6;
+      if (sl > mx) { sx *= mx / sl; sy *= mx / sl; }
+      r /= Math.sqrt(1 + Math.min(sl, mx) / (3 * r));
+      const k = n++ * 6; B[k] = p.x; B[k + 1] = p.y; B[k + 2] = r; B[k + 3] = 5; B[k + 4] = sx; B[k + 5] = sy;
+      p.r = r;
+      // the neck to the particle before it in its stream: thins as they draw apart, and pinches off
+      const q = p.prev;
+      if (q && !q.dead && q.r > 0.15 && n < CFG.maxParts * 2) {
+        const dx = p.x - q.x, dy = p.y - q.y, dl = Math.hypot(dx, dy), Lk = CFG.link * nameU();
+        const rn = CFG.neck * Math.min(r, q.r) * (1 - ss01(0.3 * Lk, Lk, dl));
+        if (rn > 0.15 && dl > 0.5) { const j = n++ * 6; B[j] = p.x; B[j + 1] = p.y; B[j + 2] = rn; B[j + 3] = 5; B[j + 4] = dx; B[j + 5] = dy; }
+        else if (dl >= Lk) p.prev = null;   // pinched off for good
+      }
+    }
+    return n;
+  }
+  // ---- each frame: attention, the dissolve, the particles, the creature's motion and look ----
+  // how fast the front moves to eat (or rebuild) ink at a steady rate (area per s); quick before it reaches the ink
+  function frontV(d, R, rateA) {
+    const U = nameU();
+    if (R < d.es[0] - 1) return CFG.vLead * U;
+    const per = (areaAt(d, R + 2) - areaAt(d, R - 2)) / 4;
+    return Math.min(CFG.vFront * U, rateA / Math.max(per, 1e-3));
+  }
+  function creatureStep(dt) {
+    SB.t += dt;
+    const px = mouse.tx, py = mouse.ty, present = mouse.ts > 0 && !busy && to === 1;
+    if (SB.px !== null && dt > 0) { const a = 1 - Math.exp(-dt * 14); SB.vx += ((px - SB.px) / dt - SB.vx) * a; SB.vy += ((py - SB.py) / dt - SB.vy) * a; }
+    SB.px = px; SB.py = py;
+    const hit = present ? touched() : null;
+    let g = hit && hit.state === 1 && hit.sdf && hit.dz ? hit : null;
+    if (g && !DR.has(g.li) && DR.size >= NDR) g = null;   // (every dissolve slot busy: this letter waits its turn)
+    // attention: a critically damped point that follows the pointer (no overshoot); salience rises while it moves
+    if (mouse.ts > 0) {
+      if (!att.init) { att.x = px; att.y = py; att.init = true; }
+      const w = 5; att.vx += (-2 * w * att.vx - w * w * (att.x - px)) * dt; att.vy += (-2 * w * att.vy - w * w * (att.y - py)) * dt;
+      att.x += att.vx * dt; att.y += att.vy * dt;
+    }
+    att.on = mouse.ts > 0 && !busy;
+    att.sal = Math.max(att.sal * Math.exp(-dt / 3), Math.min(1, Math.hypot(SB.vx, SB.vy) / 400));
+    SB.act = g;
+    const U = nameU();
+    for (const d of DR.values()) d.Rp = d.R;
+    if (busy) {
+      // a click: the letters fill back at once, the particles shrink away and the creature fades
+      for (const [li, d] of DR) { d.R = d.R0 + (d.R - d.R0) * Math.exp(-dt / 0.12); d.RL = d.R; if (d.R - d.R0 < 0.5) DR.delete(li); }
+      PT.fade = Math.max(0, PT.fade - dt / 0.15); if (PT.fade <= 0) PT.list = [];
+      if (SB.eel) { SB.eel.fade = (SB.eel.fade === undefined ? 1 : SB.eel.fade) - dt / 0.3; if (SB.eel.fade <= 0) SB.eel = null; }
+    } else {
+      if (!PT.list.length) PT.fade = 1;
+      // the touched letter dissolves toward its floor, easing in, and easing to a stop there
+      if (g) {
+        let d = DR.get(g.li);
+        if (!d && !JOBS.has(g.li)) JOBS.set(g.li, { it: disBuild(g, nearestEdge(g, px, py) || [g.cx, g.cy]), t0: SB.t });
+      }
+      for (const li of JOBS.keys()) if (!g || g.li !== li) JOBS.delete(li);   // (attention moved on before it was ready)
+      disStep();
+      if (g && DR.get(g.li)) {
+        const d = DR.get(g.li);
+        if (d.mode === 1) turnBack(d);
+        d.mode = 0; d.dwell += dt;
+        const rem = d.Af - areaAt(d, d.R);
+        const R1 = Math.min(d.Rf, d.R + dt * frontV(d, d.R, d.Af / CFG.drainTime) * ss01(0, 0.3, d.dwell) * (0.1 + 0.9 * ss01(0, 0.12 * d.Af, rem)));
+        if (R1 > d.R) { emit(d, d.R, R1, false); d.R = d.RL = R1; }
+      }
+      // rebuilding: of the letters not touched, the ones that began dissolving first come back first. A launch front runs a
+      // flight ahead: particles leave the creature now for the ink that is rebuilt when they land
+      const wait = [...DR.values()].filter(d => d.g !== g && d.RL > d.R0).sort((a, b) => a.t0 - b.t0);
+      const par = wait.length > 2 ? CFG.refillPar : 1;
+      for (const d of DR.values()) if (d.g !== g && d.mode === 0) { d.mode = 1; d.dwell = 0; d.acc = 0; d.hist = [[SB.t, d.RL]]; }
+      wait.slice(0, par).forEach(d => {
+        d.dwell += dt;
+        const R1 = Math.max(d.R0, d.RL - dt * frontV(d, d.RL, d.Af / CFG.refillTime) * ss01(0, 0.3, d.dwell));
+        emit(d, R1, d.RL, true); d.RL = R1; d.hist.push([SB.t, d.RL]);
+      });
+      // each rebuilding letter's front follows its launch front, one flight behind, and the letter is whole again once
+      // the front is clear of the ink and the last particle is home
+      for (const [li, d] of DR) if (d.mode === 1) {
+        const tb = SB.t - CFG.tBack, h = d.hist;
+        while (h.length > 1 && h[1][0] <= tb) h.shift();
+        let R = h.length ? h[0][1] : d.RL;
+        if (h.length > 1 && tb > h[0][0]) R = h[0][1] + (h[1][1] - h[0][1]) * (tb - h[0][0]) / (h[1][0] - h[0][0]);
+        d.R = Math.max(d.RL, Math.min(d.R, R));
+        if (d.RL <= d.R0 && d.R <= d.R0 + 1e-3 && !PT.list.some(p => p.d === d && p.k === 1)) DR.delete(li);
+      }
+    }
+    // the wet lip shows while a front moves
+    for (const d of DR.values()) d.act += ((Math.abs(d.R - d.Rp) > 0.01 ? 1 : 0) - d.act) * (1 - Math.exp(-dt / 0.25));
+    // the creature holds the ink the letters have lost, less what is still flying to it
+    let massL = 0; for (const d of DR.values()) massL += areaAt(d, d.RL);
+    let fly = 0; for (const p of PT.list) if (p.k === 0) fly += p.sh;
+    const mass = Math.max(0, massL - 0.5 * fly);
+    if (!SB.eel && g && massL > 0 && !busy) {
+      // born where the letter was touched, just out on the paper
+      const d = DR.get(g.li), [x0, y0] = d.P;
+      let nx = sdfQ(g, x0 + 1, y0) - sdfQ(g, x0 - 1, y0), ny = sdfQ(g, x0, y0 + 1) - sdfQ(g, x0, y0 - 1); const nl = Math.hypot(nx, ny) || 1; nx = -nx / nl; ny = -ny / nl;
+      let x = x0, y = y0; for (let k = 0; k < 40 && sdfQ(g, x, y) > -0.8 * NZ.rb; k++) { x += nx * 1.5; y += ny * 1.5; }
+      mkEel({ x, y, vx: nx, vy: ny });
+    }
+    const E = SB.eel;
+    if (E && !busy) {
+      E.mass = mass;
+      E.mL += (mass - E.mL) * (1 - Math.exp(-dt / 0.45));   // size follows mass smoothly
+      if (massL <= 0 && E.mL < 2 && !PT.list.some(p => p.k === 0)) SB.eel = null;
+    }
+    // motion, at 120 Hz
+    const n = Math.max(1, Math.ceil(dt / (1 / 120))), h = dt / n;
+    for (let s = 0; s < (dt > 1e-5 ? n : 0); s++) if (SB.eel) needleStep(SB.eel, h * CFG.speed, SB.t - dt + (s + 1) * h);
+    if (SB.eel) { eelNodes(SB.eel, SB.t); tangleStep(SB.eel, dt); }
+    partStep(dt);
+    // uniforms
+    const Eu = SB.eel;
+    SB.rb = Math.max(2.5, Eu ? Eu.Rm : NZ.rb);
+    SB.ke = Math.max(0.8, 0.22 * SB.rb);
+    dBox[0] = dBox[1] = 1e9; dBox[2] = dBox[3] = -1e9; nEel = 0;
+    if (Eu && Eu.nodes.length && !SB.hide && Eu.Lb > 0.4 * CFG.bead * NZ.rb) {
+      const nd = Eu.nodes, m = (Eu.grow || 0) + 1.6 * U;
+      for (let i = 0; i < nd.length; i++) {
+        eelU.set([nd[i][0], nd[i][1], nd[i][8] || NZ.rb, nd[i][5]], i * 4);
+        dBox[0] = Math.min(dBox[0], nd[i][0] - m); dBox[1] = Math.min(dBox[1], nd[i][1] - m); dBox[2] = Math.max(dBox[2], nd[i][0] + m); dBox[3] = Math.max(dBox[3], nd[i][1] + m);
+      }
+      nEel = nd.length;
+    }
+    drU.fill(0); dr2U.fill(0); let k = 0;
+    for (const d of DR.values()) {
+      if (k >= NDR) break;
+      drU.set([d.R - d.eoff, CFG.round * U, CFG.lipAt * U, d.g.li + 1], k * 4);
+      dr2U.set([CFG.lip * U * d.act, CFG.lipW * U, 0, 0], k * 4); k++;
+    }
+  }
   const swellFrac = g => g.state === 1 ? 0.05 : 0.07;   // how much bigger a touched letter gets (matches the shader)
   function touchStep(dt) {
     const hit = touched();
@@ -892,7 +2511,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
       if (sw[g.li] < 0.02 || g.state !== to) continue;
       const size = g.state === 1 ? L.fs : L.bfs;
       const line = L.glyphs.filter(h => h.state === g.state && h.line === g.line).sort((a, b) => a.x - b.x);
-      const i = line.indexOf(g), grow = (g.state === 1 ? L.fs * 0.035 : swellFrac(g) * g.w * 0.5) * sw[g.li];   // name: how far its thorns reach
+      const i = line.indexOf(g), grow = (g.state === 1 ? 0 : swellFrac(g) * g.w * 0.5) * sw[g.li];   // name letters do not grow when touched
       let edge = grow;
       for (let j = i + 1; j < line.length && edge > 0; j++) {
         const gap = Math.max(0, line[j].x - (line[j - 1].x + line[j - 1].w) + size * 0.03);
@@ -915,23 +2534,30 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, letTex);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 1, 256, 1, gl.RGBA, gl.FLOAT, row1);
   }
-  function splat(t) {
+  const partsOn = () => PT.list.length > 0 && !noFX && !fxBroken;
+  function splat(t, parts) {
     const [bx, by, bw, bh] = L.box;
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-    gl.viewport(0, 0, fw, fh);
-    gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
-    const n = t === null ? 0 : sprites(t);
-    if (n > 0) {
+    // (the transition's field is only redrawn when it has something in it, or must be emptied)
+    gl.clearColor(0, 0, 0, 0);
+    if (t !== null || !PT.mainClear) { gl.bindFramebuffer(gl.FRAMEBUFFER, fbo); gl.viewport(0, 0, fw, fh); gl.clear(gl.COLOR_BUFFER_BIT); }
+    PT.mainClear = t === null;
+    const n = t === null ? 0 : sprites(t), np = parts ? partSprites() : 0;
+    const draw = (data, cnt, sx, sy) => {
       gl.useProgram(sprog);
-      gl.uniform2f(SU.uOrigin, bx, by); gl.uniform2f(SU.uSize, bw, bh); gl.uniform2f(SU.uFs, fw / bw, fh / bh);
-      gl.uniform4fv(SU.uKS, kS); gl.uniform1f(SU.uKF, kF);
+      gl.uniform2f(SU.uOrigin, bx, by); gl.uniform2f(SU.uSize, bw, bh); gl.uniform2f(SU.uFs, sx / bw, sy / bh);
+      gl.uniform4fv(SU.uKS, kS); gl.uniform1f(SU.uKF, kF); gl.uniform1f(SU.uKP, Math.max(0.3, CFG.soft * L.fs * 0.06));
       gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE); gl.blendEquation(gl.FUNC_ADD);
       gl.bindVertexArray(vao);
       gl.bindBuffer(gl.ARRAY_BUFFER, pbuf);
-      gl.bufferData(gl.ARRAY_BUFFER, vdata.subarray(0, n * 6), gl.DYNAMIC_DRAW);
-      gl.drawArrays(gl.POINTS, 0, n);
+      gl.bufferData(gl.ARRAY_BUFFER, data.subarray(0, cnt * 6), gl.DYNAMIC_DRAW); gl.drawArrays(gl.POINTS, 0, cnt);
       gl.bindVertexArray(null);
       gl.disable(gl.BLEND);
+    };
+    if (n > 0) { gl.bindFramebuffer(gl.FRAMEBUFFER, fbo); gl.viewport(0, 0, fw, fh); draw(vdata, n, fw, fh); }
+    if (parts || PT.dirty) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, pfbo); gl.viewport(0, 0, pw, ph); gl.clear(gl.COLOR_BUFFER_BIT);
+      if (np > 0) draw(PT.buf, np, pw, ph);
+      PT.dirty = parts;
     }
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   }
@@ -943,6 +2569,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     gl.activeTexture(gl.TEXTURE6); gl.bindTexture(gl.TEXTURE_2D, fTex1);
     gl.uniform1i(U.uSdf, 0); gl.uniform1i(U.uSoft, 1); gl.uniform1i(U.uId, 2); gl.uniform1i(U.uLet, 3); gl.uniform1i(U.uHole, 4);
     gl.uniform1i(U.uF0, 5); gl.uniform1i(U.uF1, 6);
+    gl.activeTexture(gl.TEXTURE9); gl.bindTexture(gl.TEXTURE_2D, fTexP); gl.uniform1i(U.uFP, 9);
     gl.uniform2f(U.uOrigin, bx, by); gl.uniform2f(U.uSize, bw, bh);
     gl.uniform1f(U.uDpr, canvas.width / W); gl.uniform1f(U.uHpx, canvas.height);
     gl.uniform1f(U.uT, now / 1000);
@@ -953,28 +2580,42 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     gl.uniform3f(U.uMouse, mouse.x, mouse.y, mouse.ts);
     gl.uniform2f(U.uView, W, H);
     gl.uniform1f(U.uNameW, L.fs * 0.06);
+    gl.activeTexture(gl.TEXTURE7); gl.bindTexture(gl.TEXTURE_2D, disTex); gl.uniform1i(U.uDis, 7);
+    gl.activeTexture(gl.TEXTURE8); gl.bindTexture(gl.TEXTURE_2D, coreTex); gl.uniform1i(U.uCore, 8);
+    gl.uniform4fv(U.uDr, drU); gl.uniform4fv(U.uDr2, dr2U);
+    const Un = L.fs * 0.06;
+    gl.uniform1f(U.uPart, partsOn() ? 1 : 0); gl.uniform1f(U.uKP, Math.max(0.3, CFG.soft * Un)); gl.uniform1f(U.uKPm, CFG.merge * Un);
+    gl.uniform1f(U.uPartSz, CFG.sz); gl.uniform1f(U.uPartR, Math.max(1, CFG.pR * Un));
+    gl.uniform4fv(U.uEel, eelU); gl.uniform4fv(U.uEel2, eel2U); gl.uniform4fv(U.uTube, tubeU); gl.uniform4fv(U.uTg, tgU); gl.uniform4fv(U.uDBox, dBox);
+    gl.uniform1i(U.uNE, nEel); gl.uniform1f(U.uRb, SB.rb || 10); gl.uniform1f(U.uKE, SB.ke || 2);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
+  function simStep(dt) {
+    const a = 1 - Math.exp(-dt * 6);
+    mouse.x += (mouse.tx - mouse.x) * a; mouse.y += (mouse.ty - mouse.y) * a; mouse.s += (mouse.ts - mouse.s) * a;
+    touchStep(dt);
+    creatureStep(dt);
+  }
   // at rest the letters only breathe slowly, so the page draws at 30 fps; touch and transitions run at full rate
-  let lastDraw = 0;
+  let lastDraw = 0, simHold = false, wantFrame = false;
   function calm() {
-    if (busy || dbgT !== null || touched()) return false;
+    if (busy || dbgT !== null || touched() || SB.eel || DR.size || PT.list.length) return false;
     for (const g of L.glyphs) { const i = g.li; if (Math.abs(sw[i]) + Math.abs(swv[i]) + Math.abs(off[i]) + Math.abs(offv[i]) > 2e-3) return false; }
     return true;
   }
   function frame(now) {
+    if (simHold && !wantFrame) { requestAnimationFrame(frame); return; }
+    wantFrame = false;
     if (now - lastDraw < 31 && calm()) { requestAnimationFrame(frame); return; }
     lastDraw = now;
     if (t0 === null) t0 = now;
     const dt = Math.min(0.05, (now - (last || now)) / 1000); last = now;
     if (dbgT !== null) { tau = dbgT; now = 20000 + dbgT * 1000; }
     else tau = reduced || noFX || fxBroken ? 1e4 : (now - t0) / 1000 - (from === 0 ? 0.15 : 0);
-    const a = 1 - Math.exp(-dt * 6);
-    mouse.x += (mouse.tx - mouse.x) * a; mouse.y += (mouse.ty - mouse.y) * a; mouse.s += (mouse.ts - mouse.s) * a;
-    touchStep(dt);
-    const act = busy && tau <= endT && !noFX && !fxBroken;
-    if (act) { splat(Math.max(0, tau)); fieldDirty = true; }
-    else if (fieldDirty && !noFX) { splat(null); fieldDirty = false; }
+    if (!simHold) simStep(dt);
+    const act = busy && tau <= endT && !noFX && !fxBroken, pOn = partsOn();
+    if (act || pOn) { splat(act ? Math.max(0, tau) : null, pOn); fieldDirty = true; }
+    else if (fieldDirty && !noFX) { splat(null, false); fieldDirty = false; }
     render(reduced ? 0 : now, act);
     if (busy && tau > endT) { busy = false; linkEls.forEach(el => el.classList.toggle('on', to === 2)); if (!warmed && dbgT === null) (window.requestIdleCallback || setTimeout)(warm, { timeout: 1500 }); }
     if (!reduced || busy || dbgT !== null) requestAnimationFrame(frame); else running = false;
@@ -993,8 +2634,10 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
   function rebuild() {
     if (innerWidth < 50 || innerHeight < 50) return;
     layout();
+    DR.clear(); PT.list = []; SB.act = null; SB.eel = null;   // the letters were rebuilt: start clean
     canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
     build();
+    needleBuild();
   }
   while (innerWidth < 50 || innerHeight < 50) await new Promise(r => requestAnimationFrame(r));
   rebuild();
@@ -1007,6 +2650,42 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     window.__go = (f, t, x, y) => { dbgT = 0; go(f, t, x !== undefined ? [x, y] : null); };
     window.__setTime = s => { dbgT = s; };
     window.__frame = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    // deterministic creature testing on slow (software) renderers: __hold() stops the frame loop stepping the simulation;
+    // __trace(secs, fps, [[t, x, y] | [t, -1]]) steps it with a scripted pointer; __draw() renders the current state
+    window.__hold = (v = true) => { simHold = v; };
+    window.__hide = v => { SB.hide = v; };
+    window.__draw = () => new Promise(r => { wantFrame = true; requestAnimationFrame(() => requestAnimationFrame(r)); });
+    window.__m2 = () => { const E = SB.eel; return { mode: E ? E.mode : '-', Lb: E ? +E.Lb.toFixed(1) : 0, om: E ? +(E.om || 0).toFixed(1) : 0, np: PT.list.length, dr: [...DR.values()].map(d => d.g.ch + ':' + (areaAt(d, d.R) / d.A).toFixed(2) + (d.mode ? 'r' : 'd')).join(' ') }; };
+    window.__dr = () => [...DR.values()].map(d => ({ ch: d.g.ch, li: d.g.li, f: +(areaAt(d, d.R) / d.A).toFixed(3), fl: +(areaAt(d, d.RL) / d.A).toFixed(3), mode: d.mode, R: +(d.R - d.R0).toFixed(1) }));
+    // fixed-step sequences: __run(secs, [[t, x, y] | [t, -1]]) steps the simulation at 60 Hz with a scripted pointer, and
+    // moves the shader's clock with it (so a frame rendered with __draw() is what a 60 fps screen would show at that time)
+    let runT = 0;
+    window.__run = (secs, ev = []) => {
+      let t = 0, ei = 0; const N = Math.round(secs * 60);
+      for (let f = 0; f < N; f++) {
+        while (ei < ev.length && ev[ei][0] <= t + 1e-6) { const e = ev[ei++]; if (e[1] < 0) mouse.ts = 0; else { mouse.tx = e[1]; mouse.ty = e[2]; mouse.ts = 1; if (mouse.x < -1e3) { mouse.x = e[1]; mouse.y = e[2]; } } }
+        simStep(1 / 60); t += 1 / 60; runT += 1 / 60;
+      }
+      dbgT = 10 + runT;
+      return window.__m2();
+    };
+    window.__box = () => [...dBox];
+    window.__click = (x, y) => { if (!busy && to !== 0) go(to, to === 1 ? 2 : 1, [x, y]); };
+    window.__geo = () => L.nameLetters.map(g => ({ ch: g.ch, li: g.li, x: g.x, y: g.y, w: g.w, cx: g.cx, cy: g.cy }));
+    // how long each letter's dissolve setup took (ms) and its ink: window.__dis()
+    window.__dis = () => { const o = {}; for (const g of L.nameLetters) if (g.dz) { const it = disBuild(g, nearestEdge(g, g.cx - 10, g.cy) || [g.cx, g.cy]); let mx = 0, tot = 0, r; for (;;) { const t0 = performance.now(); r = it.next(); const dt = performance.now() - t0; mx = Math.max(mx, dt); tot += dt; if (r.done) break; } const d = r.value; o[g.ch + g.li] = { ms: +tot.toFixed(1), slice: +mx.toFixed(1), A: Math.round(d.A), Af: Math.round(d.Af), parts: Math.round(d.Af / d.sh) }; } return o; };
+    window.__trace = (secs, fps, ev = []) => {
+      const out = [], k = Math.max(1, Math.round(60 / fps)); let t = 0, ei = 0;
+      for (let f = 0; f < Math.round(secs * fps); f++) {
+        for (let i = 0; i < k; i++) {
+          while (ei < ev.length && ev[ei][0] <= t + 1e-6) { const e = ev[ei++]; if (e[1] < 0) mouse.ts = 0; else { mouse.tx = e[1]; mouse.ty = e[2]; mouse.ts = 1; if (mouse.x < -1e3) { mouse.x = e[1]; mouse.y = e[2]; } } }
+          simStep(1 / 60); t += 1 / 60;
+        }
+        const E = SB.eel;
+        out.push({ t: +t.toFixed(3), m: E ? E.mode : '-', n: E ? E.nodes.map(p => [+p[0].toFixed(1), +p[1].toFixed(1), +(p[8] || 0).toFixed(1), +p[5].toFixed(2)]) : [], dr: window.__dr(), np: PT.list.length });
+      }
+      return JSON.stringify({ f: out });
+    };
     window.__info = () => ({ endT, drops: drops.length, src: srcP.length, tgt: tgtP.length, busy, noFX, fxBroken,
                              namePts: L.glyphs.filter(g => g.state === 1).reduce((s, g) => s + g.pts.length, 0),
                              bioPts: L.glyphs.filter(g => g.state === 2).reduce((s, g) => s + g.pts.length, 0) });
