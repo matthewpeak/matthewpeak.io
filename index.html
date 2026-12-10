@@ -29,7 +29,7 @@
   :root { --bg: #eff1f5; --ink: #0d0d0d; }
   html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink); overflow: hidden; }
   body { -webkit-tap-highlight-color: transparent; }
-  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; cursor: pointer; touch-action: none; }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; cursor: default; touch-action: none; }
   .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
   .lk { position: fixed; display: none; color: transparent; text-decoration: none; cursor: pointer; }
   .lk.on { display: block; }
@@ -2642,7 +2642,26 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
   while (innerWidth < 50 || innerHeight < 50) await new Promise(r => requestAnimationFrame(r));
   rebuild();
 
-  canvas.addEventListener('click', e => { if (!busy && to !== 0) go(to, to === 1 ? 2 : 1, [e.clientX, e.clientY]); });
+  // only the words are clickable: a pointer over them, the plain arrow everywhere else
+  function overText(x, y) {
+    if (busy || to === 0 || !L) return false;
+    const pad = to === 1 ? L.fs * 0.06 : L.bfs * 0.5, rows = new Map();
+    for (const g of L.glyphs) {
+      if (g.state !== to) continue;
+      const t = to === 1 ? g.y - L.fs * 0.78 : g.y - L.bfs, b = to === 1 ? g.y + L.fs * 0.08 : g.y + L.bfs * 0.35;
+      const r = rows.get(g.line);
+      if (!r) rows.set(g.line, [g.x, t, g.x + g.w, b]);
+      else { r[0] = Math.min(r[0], g.x); r[1] = Math.min(r[1], t); r[2] = Math.max(r[2], g.x + g.w); r[3] = Math.max(r[3], b); }
+    }
+    for (const r of rows.values()) if (x >= r[0] - pad && x <= r[2] + pad && y >= r[1] - pad && y <= r[3] + pad) return true;
+    return false;
+  }
+  let cx_ = -1e4, cy_ = -1e4;
+  const setCursor = () => { const c = overText(cx_, cy_) ? 'pointer' : 'default'; if (canvas.style.cursor !== c) canvas.style.cursor = c; };
+  canvas.addEventListener('pointermove', e => { cx_ = e.clientX; cy_ = e.clientY; setCursor(); });
+  canvas.addEventListener('pointerleave', () => { cx_ = cy_ = -1e4; setCursor(); });
+  setInterval(setCursor, 200);   // catches the end of a transition (the words have moved under a still pointer)
+  canvas.addEventListener('click', e => { if (!busy && to !== 0 && overText(e.clientX, e.clientY)) { go(to, to === 1 ? 2 : 1, [e.clientX, e.clientY]); canvas.style.cursor = 'default'; } });
   let rt;
   addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(() => { rebuild(); if (!busy) plan(to, to); else plan(from, to, lastOrigin); }, 150); });
   if (DEBUG) {
