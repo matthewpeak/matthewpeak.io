@@ -259,6 +259,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
         if (s > 0 && ids[i * 4 + c] === g.li + 1) { px.push(bx + (xx + 0.5) / sc); py.push(by + (yy + 0.5) / sc); sd.push(s); maxSd = Math.max(maxSd, s); }
       }
       const n = px.length; g.pts = [];
+      g.ink = { x: Float32Array.from(px), y: Float32Array.from(py), sp: stride / sc };   // (every inside pixel: for the transitions' droplets and fronts)
       if (!n) continue;
       const thr = Math.min(big ? sp * 0.35 : 0.45, maxSd * 0.5);
       const dm = new Float32Array(n).fill(1e9), chosen = [];
@@ -523,7 +524,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
 
   // ---------- choreography ----------
   // per letter: (leave start, filled time, centre x, centre y) and (-, size, swell, push)
-  const let0 = new Float32Array(256 * 4 * 2);
+  const let0 = new Float32Array(256 * 4 * 4);   // rows: (leave, filled, centre) (-, size, swell, push) (front seed, t0, t1) (front mode, eMin, eMax, noise)
   let endT = 0;
   function setLetter(g, tL, tF) {
     const i = g.li * 4, j = (256 + g.li) * 4;
@@ -565,11 +566,13 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     return cap;
   }
   function plan(from, to, origin) {
-    endT = 0; drops = []; srcP = []; tgtP = []; big = null;
+    endT = 0; drops = []; srcP = []; tgtP = []; big = null; TR.P = []; TR.big = null; TR.pen = null;
+    if (TR.on && from !== to) { trPlan(from, to, origin); return; }
+    for (let i = 512 * 4; i < 1024 * 4; i++) let0[i] = 0;
     for (const g of L.glyphs) setLetter(g, -1e9, 1e9);   // absent
     if (from === to) {
       for (const g of L.glyphs) if (g.state === to) setLetter(g, 1e9, -1e9);
-      upload(3, letTex, 256, 2, let0); return;
+      upload(3, letTex, 256, 4, let0); return;
     }
     const [cx, cy] = L.center, fs = L.fs;
     tgtP = ptsOf(to).map(p => Object.assign({}, p, { arr: [] }));
@@ -697,7 +700,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     endT = last + 0.5;
     kS = [2.0, 2.0, 0.7, 0.7];
     vdata = new Float32Array((drops.length + srcP.length + tgtP.reduce((n, p) => n + p.m.length, 0) + 4) * 6);
-    upload(3, letTex, 256, 2, let0);
+    upload(3, letTex, 256, 4, let0);
   }
   // positions and sizes of everything at time t, as point sprites (x, y, r, channel, tail x, tail y)
   function sprites(t) {
@@ -740,6 +743,261 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
       r = big.R * Math.sqrt(Math.max(0, 1 - gone / big.tb.length)) * (1 + 0.08 * Math.exp(-u * 10) * Math.sin(u * 30));
     }
     return r;
+  }
+
+  // ---------- transitions: fronts and single droplets ----------
+  // Every letter that comes or goes does it along a front (the wet noise edge the touch uses: shader eTr), and the ink
+  // travels between them only as single small droplets, drawn as beads like the creature's. Four choreographies (CFG.tr):
+  //   write   the droplets gather into a standing tornado that writes the text as it passes over it (the creature writes)
+  //   drift   condense / evaporate: droplets thin as they lift off, drift on a slow swirl and condense into the new text
+  //   splash  the old story, finer: a glossy drop falls and splashes; a click bursts the text, it swirls and is sucked in
+  //   direct  each droplet flies its own arc from where it leaves to where it lands
+  const TR = { on: true, P: [], big: null, pen: null, kind: 'direct' };
+  const eTrJ = (x, y, sx, sy, amp, fl) => { const dx = x - sx, dy = y - sy; return Math.hypot(dx, dy) * (1 + 0.12 * Math.sin(Math.atan2(dy, dx) * 3 + fl * 1.7)) + amp * (Math.sin(x * 0.045 + fl * 2.1) * Math.sin(y * 0.052 - fl * 1.3) + 0.5 * Math.sin(x * 0.11 - y * 0.09 + fl * 0.7)); };
+  let trS = 1;
+  const trR = () => { trS = (trS * 16807) % 2147483647; return (trS - 1) / 2147483646; };
+  // a letter's front: seed, start and end time, appear (+1) or leave (-1); returns the time it passes a point
+  function setFront(g, mode, sx, sy, t0, t1, amp) {
+    const I = g.ink, fl = g.li; let lo = 1e9, hi = -1e9;
+    for (let i = 0; i < I.x.length; i++) { const e = eTrJ(I.x[i], I.y[i], sx, sy, amp, fl); if (e < lo) lo = e; if (e > hi) hi = e; }
+    const r2 = (512 + g.li) * 4, r3 = (768 + g.li) * 4;
+    let0[r2] = sx; let0[r2 + 1] = sy; let0[r2 + 2] = t0; let0[r2 + 3] = t1;
+    let0[r3] = mode; let0[r3 + 1] = lo; let0[r3 + 2] = hi; let0[r3 + 3] = amp;
+    const a = lo - 2, b = hi + 2;
+    return (x, y) => t0 + (t1 - t0) * (eTrJ(x, y, sx, sy, amp, fl) - a) / (b - a);
+  }
+  // droplets for a letter: points spread over its ink, about one per sp x sp of it
+  function inkSamples(g, sp) {
+    const I = g.ink, n0 = I.x.length; if (!n0) return [];
+    const area = n0 * I.sp * I.sp, n = Math.max(2, Math.round(area / (sp * sp))), out = [];
+    for (let k = 0; k < n; k++) { const i = Math.floor(trR() * n0); out.push({ x: I.x[i] + (trR() - 0.5) * I.sp, y: I.y[i] + (trR() - 0.5) * I.sp, g }); }
+    return out;
+  }
+  function nearestInk(g, x, y) {
+    const I = g.ink; let bd = 1e18, bx = g.cx, by = g.cy;
+    for (let i = 0; i < I.x.length; i += 3) { const d = (I.x[i] - x) ** 2 + (I.y[i] - y) ** 2; if (d < bd) { bd = d; bx = I.x[i]; by = I.y[i]; } }
+    return [bx, by];
+  }
+  const blockOf = st => st === 1 ? L.nameBox : L.bioBox;
+  function trPlan(from, to, origin) {
+    trS = 7 + from * 31 + to * 17;
+    const kind = TR.kind = CFG.tr, U = L.fs * 0.06, Ub = L.bfs;
+    TR.P = []; TR.big = null; TR.pen = null;
+    for (let i = 512 * 4; i < 1024 * 4; i++) let0[i] = 0;
+    for (const g of L.glyphs) setLetter(g, -1e9, 1e9);
+    const rOf = st => st === 1 ? Math.max(1.4, 0.13 * U) : Math.min(1.5, Math.max(0.9, 0.075 * Ub));
+    const spOf = st => (kind === 'write' ? 1.6 : 1) * (st === 1 ? (COARSE ? 9 : 6.5) : (COARSE ? 4.5 : 3.2));
+    const ampOf = st => st === 1 ? 0.8 * U : 0.25 * Ub;
+    const sb = from ? blockOf(from) : null, tb_ = blockOf(to);
+    const O = origin ? [origin[0], origin[1]] : L.center.slice();
+    // where the click falls, carried over to the arriving block
+    const Ot = sb ? [tb_[0] + (tb_[2] - tb_[0]) * Math.min(1, Math.max(0, (O[0] - sb[0]) / (sb[2] - sb[0]))), (tb_[1] + tb_[3]) / 2] : [(tb_[0] + tb_[2]) / 2, (tb_[1] + tb_[3]) / 2];
+    const leaving = from ? L.glyphs.filter(g => g.state === from && g.ink) : [], arriving = L.glyphs.filter(g => g.state === to && g.ink);
+    for (const g of leaving) setLetter(g, 1e9, -1e9);
+    for (const g of arriving) setLetter(g, 1e9, -1e9);
+    // ---- sources: what leaves, and when (the front passing it) ----
+    let S = [];
+    if (from) {
+      let md = 1; for (const g of leaving) md = Math.max(md, Math.hypot(g.cx - O[0], g.cy - O[1]));
+      const Ls = from === 1 ? 0.32 : 0.28, Dl = from === 1 ? 0.42 : 0.22;
+      for (const g of leaving) {
+        const [sx, sy] = nearestInk(g, O[0], O[1]), t0 = 0.02 + Ls * Math.hypot(g.cx - O[0], g.cy - O[1]) / md;
+        const tf = setFront(g, -1, sx, sy, t0, t0 + Dl, ampOf(from));
+        setLetter(g, t0 + Dl + 0.02, 1e9);   // (gone for good once its front has passed)
+        for (const q of inkSamples(g, spOf(from))) { q.t = tf(q.x, q.y); q.r = rOf(from); S.push(q); }
+      }
+      S.sort((a, b) => a.t - b.t);
+    }
+    // ---- targets: where each lands, and when (the arriving front reaching it) ----
+    const T = [];
+    const pushT = (g, tf) => { for (const q of inkSamples(g, spOf(to))) { q.t = tf(q.x, q.y); q.r = rOf(to); T.push(q); } };
+    let md2 = 1; for (const g of arriving) md2 = Math.max(md2, Math.hypot(g.cx - Ot[0], g.cy - Ot[1]));
+    const fr = [];   // per arriving letter: [seed x, seed y, t0, t1]
+    if (kind === 'write') {
+      // the pen: a standing tornado that passes over the text. The name is written line by line, the second line back the
+      // other way; the bio in one sweep across the whole block
+      const wp = [], lines = [...new Set(arriving.map(g => g.line))].sort((a, b) => a - b);
+      const vel = to === 1 ? 1300 : 850, Hn = to === 1 ? L.fs * 0.78 : ((tb_[3] - tb_[1]) + 8) * 1.3;
+      const gather = from ? (leaving.length ? Math.max(...leaving.map(g => let0[(512 + g.li) * 4 + 3])) + 0.15 : 0.5) : 0.55;
+      let t = 0, px = from ? O[0] : tb_[0] - Hn * 0.55, py = from ? O[1] : (to === 1 ? arriving.filter(g => g.line === lines[0])[0].cy : (tb_[1] + tb_[3]) / 2);
+      wp.push([0, px, py]); t = gather; wp.push([t, px, py]);
+      const sweeps = to === 1 ? lines.map((ln, i) => ({ gs: arriving.filter(g => g.line === ln), dir: i % 2 ? -1 : 1 })) : [{ gs: arriving, dir: 1 }];
+      for (const sw of sweeps) {
+        const x0 = Math.min(...sw.gs.map(g => g.x)), x1 = Math.max(...sw.gs.map(g => g.x + g.w)), y = to === 1 ? sw.gs[0].cy : (tb_[1] + tb_[3]) / 2;
+        const xs = sw.dir > 0 ? x0 - 10 : x1 + 10, xe = sw.dir > 0 ? x1 + 10 : x0 - 10;
+        t += Math.max(0.18, Math.hypot(xs - px, y - py) / 1500); wp.push([t, xs, y]);
+        const tS = t; t += Math.abs(xe - xs) / vel; wp.push([t, xe, y]);
+        for (const g of sw.gs) {
+          const lead = sw.dir > 0 ? g.x : g.x + g.w, trail = sw.dir > 0 ? g.x + g.w : g.x;
+          const ta = tS + Math.abs(lead - xs) / vel, tz = tS + Math.abs(trail - xs) / vel;
+          const [sx, sy] = nearestInk(g, lead, g.cy);
+          fr.push([g, sx, sy, ta, tz + 0.12]);
+        }
+        px = xe; py = y;
+      }
+      t += 0.35; wp.push([t, px + (to === 1 && sweeps.length % 2 === 0 ? -60 : 60), py]);
+      const pr = Hn * (to === 1 ? 0.3 : 0.55), bx0 = L.box[0] + pr + 6, bx1 = L.box[0] + L.box[2] - pr - 6;
+      for (const w of wp) w[1] = Math.min(bx1, Math.max(bx0, w[1]));
+      TR.pen = { wp, H: Hn, R: pr };
+    } else {
+      // every letter from the point nearest where the click (or the middle) lands
+      const A0 = from ? (kind === 'drift' ? 0.5 : kind === 'splash' ? 0.55 : 0.4) : (kind === 'splash' ? 0.95 : kind === 'drift' ? 0.45 : 0.5);
+      const La = to === 1 ? 0.45 : 0.35, Da = to === 1 ? 0.5 : 0.26;
+      for (const g of arriving) {
+        let sx, sy, t0;
+        if (!from && kind === 'drift') { const i = Math.floor(trR() * g.ink.x.length); sx = g.ink.x[i]; sy = g.ink.y[i]; t0 = A0 + 0.5 * trR(); }
+        else if (!from && kind === 'direct') { [sx, sy] = nearestInk(g, g.x, g.cy); t0 = A0 + 0.6 * (g.cx - tb_[0]) / Math.max(1, tb_[2] - tb_[0]) + (g.line % 2) * 0.12; }
+        else { [sx, sy] = nearestInk(g, Ot[0], Ot[1]); t0 = A0 + La * Math.hypot(g.cx - Ot[0], g.cy - Ot[1]) / md2; }
+        fr.push([g, sx, sy, t0, t0 + Da * (kind === 'drift' && !from ? 1.4 : 1)]);
+      }
+    }
+    // ---- pair droplets: in order of leaving with targets in order of landing ----
+    const fset = () => { T.length = 0; for (const [g, sx, sy, t0, t1] of fr) { pushT(g, setFront(g, 1, sx, sy, t0, t1, ampOf(to))); setLetter(g, 1e9, t1); } T.sort((a, b) => a.t - b.t); };
+    fset();
+    // (the tornado carries only as many droplets as the text it writes takes: the rest of a leaving letter's ink goes with them)
+    const M = kind === 'write' && from ? T.length : Math.max(S.length, T.length);
+    const Fmin = kind === 'direct' ? 0.55 : kind === 'drift' ? 0.85 : kind === 'splash' ? 0.6 : 0.6;
+    if (from && kind !== 'write') {
+      // the arriving fronts wait until every droplet has had time to fly
+      let sh = 0; for (let k = 0; k < M; k++) { const s = S[Math.floor(k * S.length / M)], q = T[Math.floor(k * T.length / M)]; sh = Math.max(sh, s.t + Fmin - q.t); }
+      if (sh > 0) { for (const f of fr) { f[3] += sh; f[4] += sh; } fset(); }
+    }
+    const cx = L.center[0], cy = L.center[1], swirl = from === 2 ? -1 : 1;
+    if (kind === 'splash' && !from) {
+      const Rb = Math.min(L.fs * 0.55, 110), tI = 0.55;
+      TR.big = { x: cx, y: cy, R: Rb, tI, tb: [] };
+    }
+    for (let k = 0; k < M; k++) {
+      const q = T[Math.floor(k * T.length / M)], P = { x1: q.x, y1: q.y, ta: q.t, r1: q.r, sd: trR(), z: 0 };
+      if (from) {
+        const s = S[Math.floor(k * S.length / M)], rep = Math.floor(k * S.length / M) === Math.floor((k - 1) * S.length / M) && k > 0;
+        P.x0 = s.x; P.y0 = s.y; P.tb = s.t + (rep ? 0.03 + 0.05 * trR() : 0); P.r0 = s.r; P.g0 = s.g;
+      }
+      if (kind === 'direct') {
+        if (!from) {
+          // they come in from all round the name, out of the paper's edge of view
+          const a = trR() * 6.283, ex = Math.min((tb_[2] - tb_[0]) / 2 + 50, L.box[2] / 2 - 18), ey = Math.min((tb_[3] - tb_[1]) / 2 + 45, L.box[3] / 2 - 18), d = 0.75 + 0.25 * Math.sqrt(trR());
+          P.x0 = L.box[0] + L.box[2] / 2 + Math.cos(a) * ex * d; P.y0 = L.box[1] + L.box[3] / 2 + Math.sin(a) * ey * d;
+          P.tb = 0.03 + 0.3 * trR(); P.r0 = 0; P.appear = 1; P.ta = Math.max(P.ta, P.tb + 0.5);
+        }
+        const dx = P.x1 - P.x0, dy = P.y1 - P.y0, Ld = Math.hypot(dx, dy);
+        const side = P.g0 ? (P.g0.li % 2 ? 1 : -1) : (trR() < 0.5 ? 1 : -1);
+        P.arc = side * Math.min(0.3 * Ld, 140) * (0.55 + 0.45 * trR());
+      } else if (kind === 'drift') {
+        if (!from) { const a = trR() * 6.283, d = 50 + 140 * Math.sqrt(trR()); P.x0 = P.x1 + Math.cos(a) * d; P.y0 = P.y1 + Math.sin(a) * d * 0.7 - 30; P.tb = Math.max(0.02, P.ta - 0.9 - 0.5 * trR()); P.r0 = 0; P.appear = 1; }
+        P.W = 25 + 70 * trR(); P.ph = trR() * 6.283; P.w = (trR() < 0.5 ? -1 : 1) * (1.5 + 2.5 * trR()); P.lift = 20 + 50 * trR();
+      } else if (kind === 'splash') {
+        // free flight in polar coordinates about the middle (radial throw, spin, both slowed), then sucked onto its point
+        if (!from) {
+          const B = TR.big, a = k * 2.39996 + trR() * 0.3, rad = B.R * (0.45 + 0.5 * Math.sqrt(trR()));
+          P.ox = cx; P.oy = cy; P.ay = 0.72; P.rr0 = rad; P.th0 = a; P.vr = 260 + 420 * trR() * (rad / B.R); P.w0 = 0.4 + 0.7 * trR();
+          P.tb = B.tI + 0.015 + 0.11 * trR() * (1 - rad / B.R); B.tb.push(P.tb); P.r0 = rOf(1) * 1.2; P.x0 = cx; P.y0 = cy;
+        } else {
+          const ay = 0.72, qx = P.x0 - cx, qy = (P.y0 - cy) / ay;
+          P.ox = cx; P.oy = cy; P.ay = ay; P.rr0 = Math.hypot(qx, qy); P.th0 = Math.atan2(qy, qx) + (trR() - 0.5) * 0.12;
+          P.vr = from === 1 ? -(30 + 90 * trR()) : 50 + 130 * trR(); P.w0 = swirl * (from === 1 ? 100 + 110 * trR() : 80 + 90 * trR()) / Math.max(P.rr0, 140);
+        }
+        P.ts = Math.max(P.tb + 0.12, P.ta - 0.32 - 0.12 * trR());
+      } else if (kind === 'write') {
+        // a place in the tornado: height, how far out, phase
+        P.h = trR(); P.rho = 0.35 + 0.65 * Math.sqrt(trR()); P.th = trR() * 6.283; P.om = 9 * (0.85 + 0.3 * trR());
+        if (!from) { P.tb = 0.03 + 0.4 * trR(); P.r0 = rOf(to); P.appear = 1; const w0 = TR.pen.wp[0]; P.x0 = w0[1]; P.y0 = w0[2]; }
+        P.tr = P.ta - 0.16;   // leaves the tornado this long before it lands
+        P.tin = (P.tb || 0) + 0.45;   // fully in the tornado by then
+        if (P.tr < P.tin) P.tin = Math.max(P.tb + 0.08, P.tr - 0.05);
+      }
+      if (P.r0 === undefined) P.r0 = P.r1;
+      TR.P.push(P);
+    }
+    let last = 0;
+    for (const P of TR.P) last = Math.max(last, P.ta);
+    for (const [g, , , , t1] of fr) last = Math.max(last, t1);
+    endT = last + 0.3;
+    drops = []; srcP = []; tgtP = []; big = null;
+    upload(3, letTex, 256, 4, let0);
+  }
+  function penAt(t) {
+    const wp = TR.pen.wp;
+    if (t <= wp[0][0]) return [wp[0][1], wp[0][2]];
+    for (let i = 1; i < wp.length; i++) if (t <= wp[i][0]) {
+      const a = wp[i - 1], b = wp[i], u = (t - a[0]) / Math.max(1e-4, b[0] - a[0]), e = a[0] === wp[0][0] && i === 1 ? u : u * u * (3 - 2 * u);
+      // (sweeps are at constant speed, so the text appears at an even pace: ease only the moves between them)
+      const lin = (b[1] !== a[1] && b[2] === a[2] && Math.abs(b[1] - a[1]) > 80);
+      const w = lin ? u : e;
+      return [a[1] + (b[1] - a[1]) * w, a[2] + (b[2] - a[2]) * w];
+    }
+    const l = wp[wp.length - 1]; return [l[1], l[2]];
+  }
+  function slotAt(P, t) {
+    const pn = penAt(t), pen = TR.pen, u = Math.min(1, Math.max(0, P.h));
+    const Rv = pen.R * (0.25 + 0.75 * Math.pow(1 - u, 1.2)), a = P.th + P.om * t;
+    // (a standing funnel, wide at the top; a bead's depth across it gives its near or far side)
+    return [pn[0] + P.rho * Rv * Math.cos(a), pn[1] + (u - 0.5) * pen.H * 0.9 + 0.06 * pen.H * Math.sin(a * 0.5 + 9 * P.sd), P.rho * Rv * Math.sin(a)];
+  }
+  const ez = u => u * u * (3 - 2 * u);
+  // a droplet at time t: [x, y, radius, depth, height off the paper], or null when it is not in the air
+  function trPos(P, t) {
+    if (t < P.tb || t > P.ta + 0.09) return null;
+    const kind = TR.kind;
+    let x, y, z = 0, hgt = 0, r;
+    const land = 1 - ez(Math.min(1, Math.max(0, (t - P.ta) / 0.09)));
+    if (kind === 'direct') {
+      const u = Math.min(1, (t - P.tb) / (P.ta - P.tb)), s = ez(u), dx = P.x1 - P.x0, dy = P.y1 - P.y0, Ld = Math.hypot(dx, dy) || 1, b = Math.sin(Math.PI * u);
+      x = P.x0 + dx * s - dy / Ld * P.arc * b; y = P.y0 + dy * s + dx / Ld * P.arc * b;
+      r = (P.appear ? P.r1 * ez(Math.min(1, u / 0.25)) : P.r0 + (P.r1 - P.r0) * s); hgt = 10 * b;
+    } else if (kind === 'drift') {
+      const u = Math.min(1, (t - P.tb) / (P.ta - P.tb)), s = u * u * u * (u * (u * 6 - 15) + 10), b = Math.sin(Math.PI * u), a = P.ph + P.w * t;
+      x = P.x0 + (P.x1 - P.x0) * s + Math.cos(a) * P.W * b; y = P.y0 + (P.y1 - P.y0) * s + Math.sin(a) * P.W * 0.6 * b - P.lift * b;
+      r = (P.appear ? P.r1 * ez(Math.min(1, u / 0.5)) : P.r0 + (P.r1 - P.r0) * s) * (1 - 0.55 * b); hgt = 14 * b;
+    } else if (kind === 'splash') {
+      const dt = Math.max(0, t - P.tb), rr = P.rr0 + P.vr * (1 - Math.exp(-3 * dt)) / 3, th = P.th0 + P.w0 * (1 - Math.exp(-2.2 * dt)) / 2.2;
+      let [bx, by] = keepIn(P.ox + rr * Math.cos(th), P.oy + rr * Math.sin(th) * P.ay);
+      if (t > P.ts) { const u = (t - P.ts) / (P.ta - P.ts), e = Math.min(1, u * u * (2.5 - 1.5 * u)); bx += (P.x1 - bx) * e; by += (P.y1 - by) * e; }
+      x = bx; y = by; const u = Math.min(1, (t - P.tb) / (P.ta - P.tb));
+      r = P.r0 + (P.r1 - P.r0) * ez(u); hgt = 12 * Math.sin(Math.PI * u);
+    } else {
+      const sl = slotAt(P, t);
+      if (t < P.tin) { const u = ez((t - P.tb) / (P.tin - P.tb)); x = P.x0 + (sl[0] - P.x0) * u; y = P.y0 + (sl[1] - P.y0) * u; z = sl[2] * u; }
+      else if (t < P.tr) { x = sl[0]; y = sl[1]; z = sl[2]; }
+      else { const s0 = slotAt(P, P.tr), u = ez(Math.min(1, (t - P.tr) / (P.ta - P.tr))); x = s0[0] + (P.x1 - s0[0]) * u; y = s0[1] + (P.y1 - s0[1]) * u; z = s0[2] * (1 - u); }
+      const u = Math.min(1, (t - P.tb) / (P.ta - P.tb));
+      r = (P.appear ? P.r1 * ez(Math.min(1, (t - P.tb) / 0.25)) : P.r0 + (P.r1 - P.r0) * ez(u)); hgt = 6 + 0.5 * TR.pen.R + z;
+    }
+    return [x, y, r * land, z, hgt];
+  }
+  // the transition's beads go into the over layer after whatever the creature put there
+  function trBeads(t) {
+    const B = SW.bO, Sb = SW.bS, rb = NZ.rb || 7;
+    let n = SW.baseO || 0, ns = SW.baseS || 0;
+    const items = [];
+    const big = TR.big;
+    if (big) {
+      // the big drop: falls from above (its shadow closing in under it), lands and flattens, then throws its crown
+      const B0 = big;
+      if (t < B0.tI) { const u = t / B0.tI, hh = 260 * (1 - u * u); items.push([B0.x, B0.y - hh, B0.R * 0.62, 0, hh + B0.R * 0.62, 1]); }
+      else {
+        let gone = 0; for (const e of B0.tb) gone += ssj(e, e + 0.08, t);
+        const k = Math.sqrt(Math.max(0, 1 - gone / B0.tb.length)), u = t - B0.tI;
+        const r = B0.R * (0.62 + 0.38 * Math.min(1, u / 0.06)) * k * (1 + 0.08 * Math.exp(-u * 10) * Math.sin(u * 30));
+        if (r > 0.3) items.push([B0.x, B0.y, r, 0, r * 0.5, 1]);
+      }
+    }
+    for (const P of TR.P) {
+      const p = trPos(P, t); if (!p || p[2] < 0.2) continue;
+      const q = trPos(P, t - 0.02); let sx = 0, sy = 0;
+      if (q) { sx = (p[0] - q[0]) * 1.3; sy = (p[1] - q[1]) * 1.3; const sl = Math.hypot(sx, sy), mx = p[2] * 2.2; if (sl > mx) { sx *= mx / sl; sy *= mx / sl; } }
+      items.push([p[0], p[1], p[2], p[3], p[4], 0, sx, sy]);
+    }
+    items.sort((a, b) => a[3] - b[3]);
+    const zR = TR.pen ? TR.pen.R : 1;
+    for (const it of items) {
+      if (n >= 6000) break;
+      const k = n++ * 8; B[k] = it[0]; B[k + 1] = it[1]; B[k + 2] = it[2]; B[k + 3] = 0; B[k + 4] = it[6] || 0; B[k + 5] = it[7] || 0;
+      B[k + 6] = TR.pen ? Math.min(1, Math.max(0, 0.5 + 0.5 * it[3] / zR)) : 1; B[k + 7] = 0;
+      if (ns < 6000) { const j = ns++ * 8, hp = it[4]; Sb[j] = it[0] + 0.2 * hp * 0.6; Sb[j + 1] = it[1] + 0.34 * hp * 0.6; Sb[j + 2] = it[2] * 1.3 + 0.12 * hp; Sb[j + 3] = 0; Sb[j + 4] = 0; Sb[j + 5] = 0; Sb[j + 6] = 0; Sb[j + 7] = 0.85 * Math.exp(-hp / (5 * rb)) * Math.min(1, it[2] / (0.25 * rb)); }
+    }
+    SW.nO = n; SW.nS = ns;
+    SW.box[0] = L.box[0]; SW.box[1] = L.box[1]; SW.box[2] = L.box[0] + L.box[2]; SW.box[3] = L.box[1] + L.box[3];
   }
 
   // ---------- shader ----------
@@ -797,6 +1055,11 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
          + g1.y * (g0.x * texture(t, vec2(h0.x, h1.y)) + g1.x * texture(t, h1));
   }
 
+  // the transitions' front: distance from its seed, a little uneven round it, plus a slow noise (the same sum in JS)
+  float eTr(vec2 p, vec2 sd, float amp, float fl){
+    vec2 d = p - sd;
+    return length(d) * (1.0 + 0.12 * sin(atan(d.y, d.x) * 3.0 + fl * 1.7)) + amp * (sin(p.x * 0.045 + fl * 2.1) * sin(p.y * 0.052 - fl * 1.3) + 0.5 * sin(p.x * 0.11 - p.y * 0.09 + fl * 0.7));
+  }
   // one letter, alive: x = surface for coverage, y = smoothed surface for height, z = size, w = letter id
   vec4 letterEl(float idf, int ch, vec2 c, float fill, out vec2 rip){
     rip = vec2(0.0);
@@ -829,6 +1092,23 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     float sh = texture(uSdf, uv)[ch] * S, so = texture(uSoft, uv)[ch] * S;
     float restC = sh;   // the font's own outline: no rounding that would fill the gaps inside M, h, n...
     float restH = big ? so : sh;
+    // transitions: a letter arriving grows out from a seed along a wet noise front as its droplets land; one leaving is
+    // eaten away by the same front, shedding droplets as it goes
+    if (uBusy > 0.5) {
+      vec4 c3 = texelFetch(uLet, ivec2(li, 3), 0);
+      if (c3.x != 0.0) {
+        vec4 c2 = texelFetch(uLet, ivec2(li, 2), 0);
+        float e = eTr(p, c2.xy, c3.w, fl);
+        float u = (uTau - c2.z) / max(c2.w - c2.z, 1e-3);
+        // (before it starts nothing of an arriving letter shows, not even its shade on the paper; after it ends nothing of a
+        // leaving one is left)
+        float R = u < 0.0 ? -1e4 : u > 1.0 ? 1e4 : mix(c3.y - 2.0, c3.z + 2.0, u);
+        float dis = c3.x > 0.0 ? R - e : e - R;
+        float k = big ? 0.2 * uNameW : 0.6;
+        restC = sminC(restC, dis, k); restH = sminC(restH, dis, k);
+        if (restC < -30.0) return vec4(-1e3, -1e3, 0.0, -1.0);
+      }
+    }
     // dissolving: a front spreading from where the letter was touched eats the ink along a smooth noise threshold. The
     // eaten edge is the letter's own wet edge (the same rounded bead), rounded where it meets a stroke's edge, with a
     // low wet lip riding it while it moves
@@ -1504,10 +1784,11 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     wob: 0.9,                        // precession amplitude, x open bead radius
     // the particle creature: the body is the particles themselves (look: 'beads' | 'swarm' | 'dust')
     look: 'drops',
+    tr: 'direct',                      // the intro and the name/bio transitions: 'write' | 'drift' | 'splash' | 'direct'
     dropSpread: 2.2,                  // drops: how far the droplets spread off the axis, x the coil radius
   };
   { try { const q = new URLSearchParams(location.search).get('spread'); if (q) CFG.dropSpread = +q; } catch (e) {} }
-  { try { const q = new URLSearchParams(location.search).get('look'); if (q) CFG.look = q; } catch (e) {} }
+  { try { const q = new URLSearchParams(location.search).get('look'); if (q) CFG.look = q; const r = new URLSearchParams(location.search).get('tr'); if (r) CFG.tr = r; } catch (e) {} }
   const NODES = COARSE ? 14 : 24, NDR = 6;
   const SB = { t: 0, act: null, eel: null, hide: false, vx: 0, vy: 0, px: null, py: null };
   const eelU = new Float32Array(32 * 4), eel2U = new Float32Array(32 * 4), tubeU = new Float32Array(6 * 4), tgU = new Float32Array(24), dBox = new Float32Array(4);
@@ -2638,7 +2919,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
       for (const e of Ls) { if (n >= 6000) break; const k = n++ * 8; buf[k] = e[1]; buf[k + 1] = e[2]; buf[k + 2] = e[3]; buf[k + 3] = e[0]; buf[k + 4] = e[4]; buf[k + 5] = e[5]; buf[k + 6] = e[7]; buf[k + 7] = 0; }
       return n;
     };
-    SW.nU = put(L0, SW.bU); SW.nO = put(L1, SW.bO);
+    SW.nU = put(L0, SW.bU); SW.nO = put(L1, SW.bO); SW.baseO = SW.nO;
     // shadows: pushed away from the key light by the bead's height off the paper, softer and fainter the higher it is
     let n = 0; const S = SW.bS, rb = NZ.rb;
     for (const e of L0.concat(L1)) {
@@ -2646,7 +2927,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
       S[k] = e[1] + 0.2 * hp * 0.6; S[k + 1] = e[2] + 0.34 * hp * 0.6; S[k + 2] = e[3] * 1.3 + 0.12 * hp; S[k + 3] = 0; S[k + 4] = 0; S[k + 5] = 0; S[k + 6] = 0;
       S[k + 7] = 0.85 * Math.exp(-hp / (5 * rb)) * Math.min(1, e[3] / (0.25 * rb));
     }
-    SW.nS = n;
+    SW.nS = n; SW.baseS = n;
   }
   function swMembers(E, dt, L0, L1) {
     const nd = E.nodes, N = nd.length, B = SW.box;
@@ -3003,6 +3284,8 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     const act = busy && tau <= endT && !noFX && !fxBroken, pOn = partsOn();
     if (act || pOn) { splat(act ? Math.max(0, tau) : null, pOn); fieldDirty = true; }
     else if (fieldDirty && !noFX) { splat(null, false); fieldDirty = false; }
+    if (TR.on && act && SW.on && !noFX && !fxBroken) trBeads(Math.max(0, tau));
+    else if (TR.on && SW.on) { SW.nO = SW.baseO || 0; SW.nS = SW.baseS || 0; }
     render(reduced ? 0 : now, act);
     if (busy && tau > endT) { busy = false; linkEls.forEach(el => el.classList.toggle('on', to === 2)); if (!warmed && dbgT === null) (window.requestIdleCallback || setTimeout)(warm, { timeout: 1500 }); }
     if (!reduced || busy || dbgT !== null) requestAnimationFrame(frame); else running = false;
@@ -3065,6 +3348,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     window.__sw = () => ({ io: [+(SW.inA||0).toFixed(1), +(SW.outA||0).toFixed(1), +(SW.debt||0).toFixed(1), +(SW.acc||0).toFixed(2)], n: SW.m.length, nO: SW.nO, nU: SW.nU, ns: SW.ns, rB: +(SW.rB || 0).toFixed(2), vol: +SW.m.reduce((a, q) => a + q.vol, 0).toFixed(1), mL: SB.eel ? +(SB.eel.mL / memA()).toFixed(1) : 0, box: [...SW.box].map(v => Math.round(v)) });
     window.__m2 = () => { const E = SB.eel; return { mode: E ? E.mode : '-', Lb: E ? +E.Lb.toFixed(1) : 0, om: E ? +(E.om || 0).toFixed(1) : 0, np: PT.list.length, dr: [...DR.values()].map(d => d.g.ch + ':' + (areaAt(d, d.R) / d.A).toFixed(2) + (d.mode ? 'r' : 'd')).join(' ') }; };
     window.__DRm = () => DR;
+    window.__tr = () => ({ endT: +endT.toFixed(2), n: TR.P.length, kind: TR.kind });
     window.__dr = () => [...DR.values()].map(d => ({ ch: d.g.ch, li: d.g.li, f: +(areaAt(d, d.R) / d.A).toFixed(3), fl: +(areaAt(d, d.RL) / d.A).toFixed(3), mode: d.mode, R: +(d.R - d.R0).toFixed(1) }));
     // fixed-step sequences: __run(secs, [[t, x, y] | [t, -1]]) steps the simulation at 60 Hz with a scripted pointer, and
     // moves the shader's clock with it (so a frame rendered with __draw() is what a 60 fps screen would show at that time)
