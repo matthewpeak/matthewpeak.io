@@ -1804,7 +1804,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
   ['uOrigin','uSize','uFs','uKS','uKF','uKP'].forEach(k => SU[k] = gl.getUniformLocation(sprog, k));
 
   // ---------- state: 0 = nothing, 1 = name, 2 = bio ----------
-  let from = 0, to = 1, t0 = null, tau = 0, running = false, busy = false, last = 0, dbgT = DEBUG ? 0 : null;
+  let from = 0, to = 1, t0 = null, tau = 0, tauA = null, running = false, busy = false, last = 0, dbgT = DEBUG ? 0 : null;
   const mouse = { x: -1e4, y: -1e4, s: 0, tx: -1e4, ty: -1e4, ts: 0 };
   document.addEventListener('pointermove', e => { mouse.tx = e.clientX; mouse.ty = e.clientY; mouse.ts = 1; if (mouse.x < -1e3) { mouse.x = e.clientX; mouse.y = e.clientY; } });
   document.addEventListener('pointerleave', () => { mouse.ts = 0; });
@@ -3629,7 +3629,13 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     if (t0 === null) t0 = now;
     const dt = Math.min(0.05, (now - (last || now)) / 1000); last = now;
     if (dbgT !== null) { tau = dbgT; now = 20000 + dbgT * 1000; }
-    else tau = reduced || noFX || fxBroken ? 1e4 : (now - t0) / 1000 - (from === 0 ? 0.15 : 0);
+    else if (reduced || noFX || fxBroken) tau = 1e4;
+    else {
+      // the clock runs on frame time, at most 1/20 s a frame: a slow or stalled frame (just after loading, while the
+      // browser readies the shaders, or any hitch) pauses the animation instead of skipping part of it
+      tauA = tauA === null ? -(from === 0 ? 0.15 : 0) : tauA + dt;
+      tau = tauA;
+    }
     if (!simHold) simStep(dt);
     const act = busy && tau <= endT && !noFX && !fxBroken, pOn = partsOn();
     if (act || pOn) { splat(act ? Math.max(0, tau) : null, pOn); fieldDirty = true; }
@@ -3646,7 +3652,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
   function warm() { if (warmed || busy) return; warmed = true; const k = to; plan(1, 2, null); plan(2, 1, null); plan(k, k); }
   let lastOrigin = null;
   function go(f, t, origin) {
-    from = f; to = t; t0 = null; tau = 0; busy = true; lastOrigin = origin || null;
+    from = f; to = t; t0 = null; tau = 0; tauA = null; busy = true; lastOrigin = origin || null;
     plan(f, t, lastOrigin);
     linkEls.forEach(el => el.classList.remove('on'));
     if (!running) { running = true; requestAnimationFrame(frame); }
