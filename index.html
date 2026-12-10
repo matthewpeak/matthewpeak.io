@@ -3288,14 +3288,24 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
         const tx_ = ax[0] - ax[3] * l, ty_ = ax[1] + ax[2] * l;
         // (in flight the tail follows through: droplets further back answer their place more lazily, so on a turn the tail
         // swings out and catches up after; and each droplet twinkles a little, its size breathing at its own rate)
-        const fl = CFG.motion !== 'needle' || !!CFG.flair, lagM = fl ? 0.05 + 0.32 * Math.pow(Math.min(1, Math.max(0, m.u)), 1.5) : 0.06;
+        // (the tail's lazy follow-through only out on open paper: near the letters every droplet keeps tight to its place,
+        // so the body threads the strokes exactly instead of trailing across them)
+        const fl = CFG.motion !== 'needle' || !!CFG.flair, nearInk = Math.abs(ax[6]) < 0.9 || inkAt(m.x, m.y, -2 * NZ.rb);
+        m.lg = m.lg === undefined ? 0.06 : m.lg;
+        const lgT = fl && !nearInk ? 0.05 + 0.32 * Math.pow(Math.min(1, Math.max(0, m.u)), 1.5) : 0.06;
+        m.lg += (lgT - m.lg) * (1 - Math.exp(-dt / 0.15)); const lagM = m.lg;
         const ox = m.x, oy = m.y, k = 1 - Math.exp(-dt / lagM);
         m.x += (tx_ - m.x) * k; m.y += (ty_ - m.y) * k;
         if (dt > 0) { m.vx += ((m.x - ox) / dt - m.vx) * 0.5; m.vy += ((m.y - oy) / dt - m.vy) * 0.5; }
         m.tx = ax[2]; m.ty = ax[3];
         const r = m.r0 * fade * (fl ? 1 + 0.15 * Math.sin(t * (2 + 3 * m.sd) + 40 * m.sd) : 1); m.r = r;
         if (r < 0.2) continue;
-        const zz = ax[6] + 0.8 * (rr > 0.5 ? h / rr : 0) * (1 - 0.8 * Math.abs(ax[6]));
+        // over or under the letters: by the body's depth where the droplet actually is (the nearest point of the axis), not
+        // where its place on the body is, so a droplet that has not caught up yet never shows on top of a stroke the body
+        // has gone under
+        let zA = ax[6];
+        { let bd = 1e18; for (const q of nd) { const d = (q[0] - m.x) ** 2 + (q[1] - m.y) ** 2; if (d < bd) { bd = d; zA = q[5]; } } }
+        const zz = zA + 0.8 * (rr > 0.5 ? h / rr : 0) * (1 - 0.8 * Math.abs(zA));
         let sx, sy, rd; [sx, sy, rd] = blur(m.vx / 60, m.vy / 60, r, 6);
         (zz >= 0 ? L1 : L0).push([h, m.x, m.y, rd, sx, sy, A + h + r, Math.min(1, Math.max(0, 0.5 + 0.5 * h / Math.max(rr, 0.5 * r)))]);
         B[0] = Math.min(B[0], m.x - 7 * r - 4); B[1] = Math.min(B[1], m.y - 7 * r - 4); B[2] = Math.max(B[2], m.x + 7 * r + 4 + 0.6 * (A + h + r)); B[3] = Math.max(B[3], m.y + 7 * r + 4 + 0.6 * (A + h + r));
