@@ -767,6 +767,11 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
   uniform vec4 uEel[32], uEel2[32], uTube[6], uTg[6], uDBox;
   uniform int uNE;
   uniform float uRb, uKE;
+  // the particle creature, drawn in its own passes: uBO beads over the ink, uBU beads under it, uBS (r shadow, g the
+  // paper hairline round a bead lying on a stroke); uPB on/off, uPBox where they are
+  uniform sampler2D uBO, uBU, uBS;
+  uniform float uPB;
+  uniform vec4 uPBox;
   float gDrop = 0.0, gRip = 0.0, gPart = 0.0;
   const vec3 BG = vec3(0.937, 0.945, 0.961);
   const float PI = 3.14159265;
@@ -1197,7 +1202,8 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     if (c.x < uOrigin.x || c.y < uOrigin.y || c.x > uOrigin.x + uSize.x || c.y > uOrigin.y + uSize.y) { o = vec4(BG, 1.0); return; }
     vec4 f = F(c);
     bool inFlock = uNE > 1 && c.x > uDBox.x && c.y > uDBox.y && c.x < uDBox.z && c.y < uDBox.w;
-    if (f.x < -25.0 && !inFlock) { o = vec4(BG, 1.0); return; }
+    bool inP = uPB > 0.5 && c.x > uPBox.x && c.y > uPBox.y && c.x < uPBox.z && c.y < uPBox.w;
+    if (f.x < -25.0 && !inFlock && !inP) { o = vec4(BG, 1.0); return; }
     float sz = f.z, drop = gDrop, rip0 = gRip, part = gPart;
     float cov = smoothstep(-0.6, 0.6, f.x);
     // the ink sits on the page: a thin dark line where it meets the paper, nothing floating
@@ -1240,6 +1246,17 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
         col = mix(over, und, under);
       }
     }
+    if (inP) {
+      vec2 tuv = gl_FragCoord.xy / vec2(textureSize(uBO, 0));
+      vec4 S = texture(uBS, tuv), Bo = texture(uBO, tuv), Bu = texture(uBU, tuv);
+      vec3 pS = paper * (1.0 - 0.2 * S.r);
+      // beads under a stroke show on the paper only, a little shaded right at the stroke's edge
+      vec3 und = pS * (1.0 - Bu.a) + Bu.rgb * (1.0 - 0.5 * exp(-out_ / 1.6));
+      col = mix(und, inkL, cov);
+      // a bead lying on a stroke is parted from it by a hairline of paper, as in a knot diagram
+      col = mix(col, BG * 0.93, 0.85 * cov * S.g);
+      col = col * (1.0 - Bo.a) + Bo.rgb;
+    }
     o = vec4(clamp(col, 0.0, 1.0), 1.0);
   }`;
 
@@ -1276,6 +1293,64 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     o1 = vec4(ch == 4 ? v : 0.0, 0.0, 0.0, 0.0);
   }`;
 
+  // the particle creature's beads: one point sprite each, a black-chrome sphere (or, moving fast, a short teardrop along
+  // its path), drawn back to front; the same sprites give each bead its shadow on the paper and its hairline of paper
+  const bvs = `#version 300 es
+  in vec4 aP;   // x, y, radius, height above the coil's axis plane
+  in vec4 aQ;   // tail (x, y), light gain, shadow strength
+  uniform vec2 uView; uniform float uDpr; uniform int uMode;
+  flat out vec4 vP; flat out vec4 vQ;
+  void main(){
+    vec2 c = aP.xy - 0.5 * aQ.xy;
+    gl_Position = vec4(c.x / uView.x * 2.0 - 1.0, 1.0 - c.y / uView.y * 2.0, 0.0, 1.0);
+    float R = aP.z + (uMode == 2 ? min(1.6, 0.6 * aP.z) : 0.0);
+    gl_PointSize = (2.0 * R + length(aQ.xy)) * uDpr + 3.0;
+    vP = aP; vQ = aQ;
+  }`;
+  const bfs = `#version 300 es
+  precision highp float;
+  precision highp int;
+  uniform vec2 uView; uniform float uDpr, uHpx, uT; uniform int uMode;
+  flat in vec4 vP; flat in vec4 vQ;
+  out vec4 o;
+  const vec3 BG = vec3(0.937, 0.945, 0.961);
+  float sdBox(vec2 p, vec2 b){ vec2 q = abs(p) - b; return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0); }
+  vec3 V_(vec2 c){ vec2 toCam = (uView * 0.5 - c) / (1.6 * uView.x); return normalize(vec3(toCam.x, -toCam.y, 1.0)); }
+  vec3 envB(vec3 r, float g, float w){
+    vec3 e = vec3(0.004) + vec3(0.03) * smoothstep(-0.2, 0.9, dot(r.xy, vec2(-0.6, 0.8)));
+    vec2 kp = vec2(-0.3 + 0.05 * sin(uT * 0.23), 0.36 + 0.04 * sin(uT * 0.31)), kb = vec2(0.42, 0.25);
+    float wk = max(0.006, w);
+    e += vec3(6.0 * g) * (1.0 - smoothstep(-wk, wk, sdBox(r.xy - kp, kb) - 0.03)) * (kb.x * kb.y) / ((kb.x + wk) * (kb.y + wk));
+    vec2 sp = vec2(0.5 + 0.03 * sin(uT * 0.19 + 1.0), 0.02), sb = vec2(0.05, 0.4);
+    e += vec3(3.0 * g) * (1.0 - smoothstep(-wk, wk, sdBox(r.xy - sp, sb))) * (sb.x * sb.y) / ((sb.x + wk) * (sb.y + wk));
+    float wh = max(0.02, 0.5 * w);
+    return mix(e, BG * 0.55, smoothstep(0.24 + wh, 0.24 - wh, r.z));
+  }
+  void main(){
+    vec2 c = vec2(gl_FragCoord.x, uHpx - gl_FragCoord.y) / uDpr;
+    vec2 s = vQ.xy, p = c - vP.xy;
+    float L2 = dot(s, s), t = L2 > 1e-4 ? clamp(dot(p, -s) / L2, 0.0, 1.0) : 0.0;
+    vec2 q = p + s * t;
+    float r = vP.z * (1.0 - 0.55 * t), d = length(q);
+    if (uMode == 1) { float v = vQ.w * exp(-2.2 * d * d / (r * r + 1e-3)); o = vec4(v, 0.0, 0.0, 0.0); return; }
+    if (uMode == 2) { float v = clamp((r + min(1.6, 0.6 * r) - d) * uDpr + 0.5, 0.0, 1.0); o = vec4(0.0, v, 0.0, 0.0); return; }
+    float aa = clamp((r - d) * uDpr + 0.5, 0.0, 1.0);
+    if (aa <= 0.0) discard;
+    vec2 xy = q / max(r, 1e-3);
+    float zz = sqrt(max(0.0, 1.0 - dot(xy, xy)));
+    // along a teardrop's tail the surface leans back toward its path
+    vec3 n = normalize(vec3(xy.x, -xy.y, zz));
+    vec3 V = V_(c), R = reflect(-V, n);
+    // (a bead only a pixel or two across keeps its glint but not the pale rim, which would read as a hollow ring)
+    float fr = 0.2 + 0.8 * pow(1.0 - max(dot(n, V), 0.0), 5.0) * smoothstep(1.5, 4.0, r * uDpr);
+    float w = clamp(2.0 / (max(r, 0.7) * uDpr) * (1.0 + dot(xy, xy) / max(zz * zz, 0.05)), 0.0, 2.0);
+    // the key light's own glint: a hard point on every bead, so each one reads as a thing by itself
+    vec3 Hw = normalize(normalize(vec3(-0.45, 0.52, 0.72)) + V);
+    float cr = pow(max(dot(n, Hw), 0.0), 60.0) * smoothstep(0.0, 0.5, r * uDpr - 0.6);
+    float near_ = vQ.z;   // the far side of the coil loses most of its glints
+    vec3 col = vec3(0.003) * (1.0 - fr) + envB(R, 3.2, w) * fr * mix(0.12, 1.0, near_) + vec3(1.15) * cr * mix(0.25, 1.0, near_);
+    o = vec4(col * aa, aa);
+  }`;
   function sh(type, src) {
     const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
     if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
@@ -1288,10 +1363,11 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
     return p;
   }
-  let prog, sprog;
+  let prog, sprog, bprog;
   try {
     prog = link(vs, fs, ['a']);
     sprog = link(svs, sfs, ['aP', 'aS']);
+    bprog = link(bvs, bfs, ['aP', 'aQ']);
   } catch (err) { showErr(err); document.body.classList.add('nogl'); return; }
   const buf = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, buf);
@@ -1304,8 +1380,30 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
   gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 24, 0);
   gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 24, 16);
   gl.bindVertexArray(null);
+  const bvao = gl.createVertexArray(), bbuf = gl.createBuffer();
+  gl.bindVertexArray(bvao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, bbuf);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 32, 0);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 32, 16);
+  gl.bindVertexArray(null);
+  const BU = {};
+  ['uView', 'uDpr', 'uHpx', 'uT', 'uMode'].forEach(k => BU[k] = gl.getUniformLocation(bprog, k));
+  // three canvas-sized layers: beads over the ink, beads under it, shadows and hairlines
+  const bTex = [mkTex(gl.LINEAR), mkTex(gl.LINEAR), mkTex(gl.LINEAR)], bFbo = bTex.map(() => gl.createFramebuffer());
+  let bw_ = 0, bh_ = 0;
+  function allocBeads() {
+    if (bw_ === canvas.width && bh_ === canvas.height) return;
+    bw_ = canvas.width; bh_ = canvas.height;
+    bTex.forEach((t, i) => {
+      gl.activeTexture(gl.TEXTURE10 + i); gl.bindTexture(gl.TEXTURE_2D, t);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, bw_, bh_, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, bFbo[i]);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+    });
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  }
   const U = {}, SU = {};
-  ['uSdf','uSoft','uId','uLet','uHole','uF0','uF1','uFP','uOrigin','uSize','uDpr','uHpx','uT','uTau','uBusy','uKF','uFreeSz','uFreeR','uKS','uBig','uMouse','uView','uNameW','uDis','uCore','uDr','uDr2','uPart','uKP','uKPm','uPartSz','uPartR','uEel','uEel2','uTube','uTg','uDBox','uNE','uRb','uKE'].forEach(k => U[k] = gl.getUniformLocation(prog, k));
+  ['uSdf','uSoft','uId','uLet','uHole','uF0','uF1','uFP','uOrigin','uSize','uDpr','uHpx','uT','uTau','uBusy','uKF','uFreeSz','uFreeR','uKS','uBig','uMouse','uView','uNameW','uDis','uCore','uDr','uDr2','uPart','uKP','uKPm','uPartSz','uPartR','uEel','uEel2','uTube','uTg','uDBox','uNE','uRb','uKE','uBO','uBU','uBS','uPB','uPBox'].forEach(k => U[k] = gl.getUniformLocation(prog, k));
   ['uOrigin','uSize','uFs','uKS','uKF','uKP'].forEach(k => SU[k] = gl.getUniformLocation(sprog, k));
 
   // ---------- state: 0 = nothing, 1 = name, 2 = bio ----------
@@ -1404,7 +1502,12 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     tauUp: 0.9, tauDn: 2.4,          // s: spin-up and spin-down time constants
     rhoIn: 0.36,                     // (v2's inner strands; the ribbons have none)
     wob: 0.9,                        // precession amplitude, x open bead radius
+    // the particle creature: the body is the particles themselves (look: 'beads' | 'swarm' | 'dust')
+    look: 'drops',
+    dropSpread: 2.2,                  // drops: how far the droplets spread off the axis, x the coil radius
   };
+  { try { const q = new URLSearchParams(location.search).get('spread'); if (q) CFG.dropSpread = +q; } catch (e) {} }
+  { try { const q = new URLSearchParams(location.search).get('look'); if (q) CFG.look = q; } catch (e) {} }
   const NODES = COARSE ? 14 : 24, NDR = 6;
   const SB = { t: 0, act: null, eel: null, hide: false, vx: 0, vy: 0, px: null, py: null };
   const eelU = new Float32Array(32 * 4), eel2U = new Float32Array(32 * 4), tubeU = new Float32Array(6 * 4), tgU = new Float32Array(24), dBox = new Float32Array(4);
@@ -2202,8 +2305,9 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     E.om += (omT - E.om) * (1 - Math.exp(-dt / (omT > E.om ? CFG.tauUp : CFG.tauDn)));
     // coil radius: wide open on paper (a funnel); where it must pass ink it squeezes to the wall radius
     // a short body (newborn, or shrinking away) is a slim tight twist; it opens into the funnel as it lengthens
-    const lenF = 0.4 + 0.6 * ss01(3, 11, E.Lb / (CFG.open * Ko));
-    const Aopen = CFG.open * Ko * lenF, Aw = Math.min(CFG.wall * rb, 0.9 * Aopen);
+    const OPEN = SW.on ? LOOK[CFG.look].open : CFG.open;
+    const lenF = 0.4 + 0.6 * ss01(3, 11, E.Lb / (OPEN * Ko));
+    const Aopen = OPEN * Ko * lenF, Aw = Math.min(CFG.wall * rb, 0.9 * Aopen);
     const pmin = (COARSE ? 5 : 6) * Ko, pa = COARSE ? 3.2 : 4.5, pb = (COARSE ? 3 : 5) * Ko;
     const Pof = A => Math.max(pmin, pa * A + pb);
     const Lb = Math.max(E.Lb, 1), sN = new Array(N);
@@ -2305,10 +2409,13 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
   }
   function spawnBack(d, i, rib) {
     const E = SB.eel; if (!E || E.nodes.length < 2) return;
-    const U = nameU(), [, x, y] = cellXY(d, i), q = bodyPt(E, 0.8 + 0.2 * (rib ? 0.5 : rnd()), rib ? rib.beta : rnd() * 6.2832);
+    const U = nameU(), [, x, y] = cellXY(d, i);
+    let q; const mb = SW.on ? (CFG.look === 'drops' ? swTakeDrop() : swTake(d.sh)) : null;
+    if (mb) q = [mb.x, mb.y, mb.tx, mb.ty]; else q = bodyPt(E, 0.8 + 0.2 * (rib ? 0.5 : rnd()), rib ? rib.beta : rnd() * 6.2832);
+    const r0 = mb && mb.drop ? mb.r0 : pRad(U);
     // it pinches off the tail, out the back, then the flow carries it home
     const v0 = CFG.kick * U * (0.8 + 0.8 * rnd()), tw = (rnd() - 0.5) * 1.2;
-    PT.list.push({ k: 1, d, sh: d.sh, t0: SB.t - rnd() / 60, T: CFG.tBack, r0: pRad(U), fx: q[0], fy: q[1], fvx: (q[2] - q[3] * tw) * v0, fvy: (q[3] + q[2] * tw) * v0,
+    PT.list.push({ k: 1, d, sh: d.sh, t0: SB.t - rnd() / 60, T: CFG.tBack, r0, fx: q[0], fy: q[1], fvx: (q[2] - q[3] * tw) * v0, fvy: (q[3] + q[2] * tw) * v0,
                    x: q[0], y: q[1], vx: 0, vy: 0, tx: x, ty: y });
   }
   // the ink between two front positions leaves (or comes home) as particles, one per share. Most come off at a few
@@ -2361,16 +2468,17 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
       const [x, y] = keepIn(p.fx + (p.tx - p.fx) * w, p.fy + (p.ty - p.fy) * w);
       if (dt > 0) { p.vx = (x - p.x) / dt; p.vy = (y - p.y) / dt; }
       p.x = x; p.y = y;
-      if (age >= p.T) { p.dead = true; dead = true; }
+      if (age >= p.T) { p.dead = true; dead = true; if (p.k === 0 && SW.on) swArrive(p); }
     }
     if (dead) PT.list = PT.list.filter(p => !p.dead);
   }
   // point sprites (x, y, radius, channel 5, tail): each grows as it is born and shrinks into where it lands
   function partSprites() {
+    if (SW.on) return 0;   // (the particle creature draws its droplets as beads)
     let n = 0; const B = PT.buf, t = SB.t;
     for (const p of PT.list) {
       const age = t - p.t0, u = Math.min(1, age / p.T);
-      let r = p.r0 * q5(Math.min(1, Math.max(0, age / 0.14))) * (1 - ss01(p.k === 0 ? 0.8 : 0.86, 1, u)) * PT.fade;
+      let r = p.r0 * q5(Math.min(1, Math.max(0, age / 0.14))) * (1 - (p.k === 0 && SW.on && CFG.look === 'dust' ? 0 : ss01(p.k === 0 ? 0.8 : 0.86, 1, u))) * PT.fade;
       if (r < 0.15) continue;
       let sx = p.vx * CFG.streak, sy = p.vy * CFG.streak;
       const sl = Math.hypot(sx, sy), mx = r * 2.6;
@@ -2388,6 +2496,245 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
       }
     }
     return n;
+  }
+
+  // ---- the particle creature: the body is the particles themselves ----
+  // Each droplet that flies in off a letter joins the body (a member holds a fixed amount of ink, LOOK.per members to a
+  // letter) and each droplet that flies home leaves from one, so the creature is only ever its particles. Members ride
+  // the coil the ribbons used (axis, coil radius and twist from tangleStep, its spin), each drawn as its own black-chrome
+  // sphere with its own shadow; beads on the near side of the coil hide the far side, and where the axis changes depth
+  // across a stroke the near half of the coil passes over it and the far half under, so the column wraps the stroke.
+  //   beads: strands of evenly spaced beads, a turning helix (more strands as it holds more)
+  //   swarm: a tornado, every particle on its own orbit (inner ones faster), each slowly circulating up the outside and
+  //          back down the core, so the cloud shears and churns
+  //   dust:  a fine dust of single droplets in helical bands, each lagging on its own spring, so it trails and smokes
+  //          as the body moves; a few large pearls ride the strands
+  const LOOK = {
+    beads: { per: COARSE ? 60 : 85, cap: COARSE ? 200 : 420, open: CFG.open },
+    swarm: { per: COARSE ? 120 : 210, cap: COARSE ? 380 : 800, open: 4.6 },
+    dust: { per: COARSE ? 220 : 420, cap: COARSE ? 800 : 1700, open: 4.8 },
+    drops: { per: 1, cap: COARSE ? 1500 : 5000, open: 5.0 },
+  };
+  const SW = { on: true, m: [], box: new Float32Array([1e9, 1e9, -1e9, -1e9]), bO: new Float32Array(8 * 6000), bU: new Float32Array(8 * 6000), bS: new Float32Array(8 * 6000), nO: 0, nU: 0, nS: 0, ns: 0, donor: null };
+  const gauss = () => { let u = 0; for (let i = 0; i < 4; i++) u += rnd(); return (u - 2) * 1.73; };
+  const memA = () => NZ.mref / LOOK[CFG.look].per;   // ink a member holds
+  // the axis at u (0 head .. 1 tail): position, tangent, coil radius, twist phase, depth against the letters
+  function axAt(nd, u) {
+    const N = nd.length, f = Math.min(N - 1.001, Math.max(0, u * (N - 1))), i = Math.floor(f), t = f - i, a = nd[i], b = nd[i + 1];
+    let tx = b[0] - a[0], ty = b[1] - a[1]; const tl = Math.hypot(tx, ty); if (tl > 1e-4) { tx /= tl; ty /= tl; } else { tx = 1; ty = 0; }
+    const L_ = (k, j) => (a[k] || 0) + ((b[k] || 0) - (a[k] || 0)) * j;
+    return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, tx, ty, L_(9, t), L_(10, t), L_(5, t)];
+  }
+  function swAdd(ub, beta, x, y, r0) {
+    const E = SB.eel, lk = CFG.look, m = { u: Math.min(0.98, Math.max(0.02, ub)), a: beta + (E.tws || 0) + (E.twv || 0), rho: 1, g: 0, vol: 1, dying: 0, sd: rnd(), x, y, px: x, py: y, vx: 0, vy: 0, kind: 0, st: 0, ph: 0, tx: 1, ty: 0, r: 0 };
+    if (lk === 'beads' || (lk === 'dust' && rnd() < 0.08)) {
+      // onto the strand with the fewest beads
+      m.kind = 1; const c = new Array(Math.max(1, SW.ns)).fill(0);
+      for (const q of SW.m) if (q.kind === 1 && !q.dying) c[q.st % c.length]++;
+      m.st = c.indexOf(Math.min(...c)); m.ph = 2 * Math.PI * m.st / c.length;
+      m.lag = 0.02;
+    }
+    if (lk === 'swarm') {
+      // most ride the funnel's wall, a few the core
+      m.rho = rnd() < 0.72 ? 0.62 + 0.5 * rnd() : 0.12 + 0.45 * rnd(); m.w = (0.55 + 0.75 / (m.rho + 0.3)) * (0.85 + 0.3 * rnd());
+      m.rs = 0.22 + 0.48 * Math.pow(rnd(), 2.2);
+      m.au = 0.05 + 0.15 * rnd(); m.ar = 0.08 + 0.18 * rnd(); m.psi = rnd() * 6.283; m.vp = (0.5 + 0.5 * rnd()) / (0.6 + 2 * m.au);
+      m.cu = m.u - m.au * Math.cos(m.psi); m.cr = m.rho - m.ar * Math.sin(m.psi);
+      m.lag = 0.03 + 0.05 * rnd();
+      // two loose arms of the helix: each particle keeps near its arm, wandering a little round it
+      m.arm = (rnd() < 0.5 ? 0 : Math.PI) + 0.55 * gauss(); m.fq = 0.6 + 0.8 * rnd();
+    }
+    if (lk === 'dust' && m.kind === 0) {
+      m.st = Math.floor(rnd() * Math.max(2, CFG.strands)); m.da = 0.45 * gauss(); m.rho = 1 + 0.22 * gauss(); m.w = 1 + 0.12 * gauss();
+      if (rnd() < 0.25) { m.rho = 0.25 + 1.4 * rnd(); m.da = rnd() * 6.283; }   // a haze of strays between the bands
+      m.rs = Math.min(0.24, Math.max(0.14, r0 ? r0 / NZ.rb : 0.15 + 0.08 * rnd())); m.g = r0 ? 1 : 0;
+      m.lag = 0.04 + 0.3 * Math.pow(rnd(), 2);
+    }
+    SW.m.push(m);
+    return m;
+  }
+  // a droplet has reached the creature: its ink joins a member (a new one, when enough has come in)
+  function swArrive(p) {
+    if (!SB.eel || !SB.eel.nodes.length) return;
+    if (CFG.look === 'drops') { swDrop(p); return; }
+    SW.acc = (SW.acc || 0) + p.sh / memA(); SW.inA = (SW.inA || 0) + p.sh / memA();
+    // ink that already left (before this droplet had arrived to give it) is owed first
+    const pay = Math.min(SW.debt || 0, SW.acc); SW.debt = (SW.debt || 0) - pay; SW.acc -= pay;
+    const cap = LOOK[CFG.look].cap;
+    while (SW.acc >= 1) {
+      SW.acc -= 1;
+      if (SW.m.length < cap) swAdd(p.ub, p.beta, p.x, p.y, CFG.look === 'dust' ? p.r0 : 0);
+      else { const q = SW.m[Math.floor(rnd() * SW.m.length)]; q.vol = Math.min(3, q.vol + 1); }
+    }
+  }
+  // drops: the droplet that arrives is kept as it is (same size, same place, still moving); it eases onto its own orbit in
+  // the tornado, a place along the body and a distance off the axis of its own
+  function swDrop(p) {
+    const E = SB.eel;
+    if (SW.m.length >= LOOK.drops.cap) return;
+    const spin = (E.twv || 0) + (E.tws || 0);
+    SW.m.push({ drop: 1, u: Math.min(0.98, Math.max(0.02, p.ub)), rho: 1, a: p.beta, s0: spin, w: 1 + 0.18 * gauss(), r0: p.r0, sd: rnd(),
+                uT: 0.03 + 0.94 * rnd(), rT: (CFG.dropSpread || 1) * (0.35 + 0.95 * Math.sqrt(rnd())), fq: 0.4 + 0.8 * rnd(), x: p.x, y: p.y, vx: p.vx, vy: p.vy, tx: 1, ty: 0, g: 1, vol: 1, kind: 0, dying: 0, r: p.r0 });
+  }
+  // drops: the droplet that leaves is one of the tail's, itself
+  function swTakeDrop() {
+    let best = -1, bi = -1;
+    for (let i = 0; i < SW.m.length; i++) { const q = SW.m[i]; const k = q.u + 0.25 * rnd(); if (k > best) { best = k; bi = i; } }
+    if (bi < 0) {
+      // none has arrived yet: the one nearest arriving turns round where it is (so no droplet is ever made or lost)
+      let pi = -1, pu = -1;
+      for (let i = 0; i < PT.list.length; i++) { const p = PT.list[i]; if (p.k !== 0) continue; const u = (SB.t - p.t0) / p.T; if (u > pu) { pu = u; pi = i; } }
+      if (pi < 0) return null;
+      const p = PT.list[pi]; PT.list.splice(pi, 1);
+      const vl = Math.hypot(p.vx, p.vy) || 1;
+      return { x: p.x, y: p.y, tx: p.vx / vl, ty: p.vy / vl, r0: p.r0, drop: 1 };
+    }
+    const m = SW.m[bi]; SW.m[bi] = SW.m[SW.m.length - 1]; SW.m.pop();
+    return m;
+  }
+  // a droplet leaves for home: from the tail-most member, which gives up its ink a droplet at a time and is gone when empty
+  function swTake(sh) {
+    const pick = () => {
+      let m = SW.donor;
+      if (!m || m.dying || SW.m.indexOf(m) < 0) {
+        m = null; let bu = -1;
+        for (const q of SW.m) if (!q.dying && q.g > 0.5) { const k = q.u + 0.15 * q.sd; if (k > bu) { bu = k; m = q; } }
+        if (!m) for (const q of SW.m) if (!q.dying) { m = q; break; }
+        SW.donor = m;
+      }
+      return m;
+    };
+    let amt = sh / memA(), src = null;
+    SW.outA = (SW.outA || 0) + amt;
+    // the ink comes out of the tail-most member; what it cannot cover comes from the next (nothing is lost between them)
+    while (amt > 1e-6) {
+      const m = pick();
+      if (!m) { SW.debt = (SW.debt || 0) + amt; break; }
+      src = src || m;
+      const g = Math.min(amt, Math.max(0, m.vol)); m.vol -= g; amt -= g;
+      if (m.vol <= 1e-6) { m.vol = 0; m.dying = 1e-4; SW.donor = null; }
+    }
+    return src;
+  }
+  function swStep(E, dt) {
+    SW.nO = SW.nU = SW.nS = 0;
+    const B = SW.box; B[0] = B[1] = 1e9; B[2] = B[3] = -1e9;
+    const L0 = [], L1 = [];
+    // droplets in flight, off a letter's edge into the creature or home again: single beads, a little stretched along their path
+    for (const p of PT.list) {
+      const age = SB.t - p.t0, u = Math.min(1, age / p.T);
+      const keep = CFG.look === 'drops';
+      let r = p.r0 * (keep && p.k === 1 ? 1 : q5(Math.min(1, Math.max(0, age / 0.14)))) * (1 - (p.k === 0 && (CFG.look === 'dust' || keep) ? 0 : ss01(p.k === 0 ? 0.8 : 0.86, 1, u))) * PT.fade;
+      p.r = r;
+      if (r < 0.2) continue;
+      let sx = p.vx * CFG.streak, sy = p.vy * CFG.streak; const sl = Math.hypot(sx, sy), mx = r * 1.6; if (sl > mx) { sx *= mx / sl; sy *= mx / sl; }
+      L1.push([1e3, p.x, p.y, r, sx, sy, 2 * r, 1]);
+      B[0] = Math.min(B[0], p.x - r - 6); B[1] = Math.min(B[1], p.y - r - 6); B[2] = Math.max(B[2], p.x + r + 6); B[3] = Math.max(B[3], p.y + r + 6);
+    }
+    if (E) swMembers(E, dt, L0, L1);
+    const put = (Ls, buf) => {
+      Ls.sort((p, q) => p[0] - q[0]);
+      let n = 0;
+      for (const e of Ls) { if (n >= 6000) break; const k = n++ * 8; buf[k] = e[1]; buf[k + 1] = e[2]; buf[k + 2] = e[3]; buf[k + 3] = e[0]; buf[k + 4] = e[4]; buf[k + 5] = e[5]; buf[k + 6] = e[7]; buf[k + 7] = 0; }
+      return n;
+    };
+    SW.nU = put(L0, SW.bU); SW.nO = put(L1, SW.bO);
+    // shadows: pushed away from the key light by the bead's height off the paper, softer and fainter the higher it is
+    let n = 0; const S = SW.bS, rb = NZ.rb;
+    for (const e of L0.concat(L1)) {
+      if (n >= 6000) break; const hp = Math.max(0, e[6]), k = n++ * 8;
+      S[k] = e[1] + 0.2 * hp * 0.6; S[k + 1] = e[2] + 0.34 * hp * 0.6; S[k + 2] = e[3] * 1.3 + 0.12 * hp; S[k + 3] = 0; S[k + 4] = 0; S[k + 5] = 0; S[k + 6] = 0;
+      S[k + 7] = 0.85 * Math.exp(-hp / (5 * rb)) * Math.min(1, e[3] / (0.25 * rb));
+    }
+    SW.nS = n;
+  }
+  function swMembers(E, dt, L0, L1) {
+    const nd = E.nodes, N = nd.length, B = SW.box;
+    if (N < 2) return;
+    const lk = CFG.look, rb = NZ.rb, fade = Math.max(0, E.fade === undefined ? 1 : E.fade);
+    const Aopen = Math.max(1, ...nd.map(p => p[9] || 0));
+    // strands: more of them as the creature holds more, so beads never crowd
+    if (lk !== 'swarm') {
+      const nb = SW.m.filter(q => q.kind === 1 && !q.dying).length;
+      let sl = 0; for (let i = 1; i < N; i++) { const a = nd[i - 1], b = nd[i]; sl += Math.hypot(b[0] - a[0], b[1] - a[1], ((a[9] + b[9]) / 2) * ((b[10] || 0) - (a[10] || 0))); }
+      const base = Math.max(2, CFG.strands), perS = Math.max(4, sl / (2.6 * 0.62 * rb));
+      const ns = lk === 'dust' ? base : Math.min(6, Math.max(base, Math.ceil(nb / perS)));
+      if (ns !== SW.ns) {
+        SW.ns = ns; const ord = SW.m.filter(q => q.kind === 1).sort((p, q) => p.u - q.u);
+        ord.forEach((q, i) => { q.st = i % ns; });
+      }
+      SW.sl = sl;
+      // even slots down each strand
+      const by = Array.from({ length: ns }, () => []);
+      for (const q of SW.m) if (q.kind === 1 && !q.dying) by[q.st % ns].push(q);
+      SW.rB = rb * 0.62;
+      for (let s = 0; s < ns; s++) {
+        const st = by[s].sort((p, q) => p.u - q.u), n = st.length;
+        st.forEach((q, i) => { q.ut = 0.05 + 0.92 * (i + 0.5) / Math.max(1, n); q.pt = 2 * Math.PI * s / ns; });
+        if (lk === 'beads' && n) SW.rB = Math.min(SW.rB, Math.max(0.3 * rb, Math.min(0.85 * rb, 0.38 * sl / n)));
+      }
+    }
+    const spin = (E.twv || 0) + (E.tws || 0), t = SB.t, a1 = 1 - Math.exp(-dt * 3);
+    if (lk === 'drops') {
+      // each droplet: eases from where it arrived to its own place in the tornado (along the body, off the axis), orbits
+      // with the column at its own slightly different rate, and wanders a little round its place
+      const ae = 1 - Math.exp(-dt / 1.2), f = Math.max(0, E.mL) / NZ.mref, wide = 1 + 0.35 * Math.min(2, f);
+      for (const m of SW.m) {
+        m.u += (m.uT + 0.04 * Math.sin(t * m.fq + 6.283 * m.sd) - m.u) * ae; m.rho += (m.rT * wide - m.rho) * ae;
+        const ax = axAt(nd, Math.min(0.99, Math.max(0.01, m.u))), A = ax[4];
+        const th = m.a + ax[5] + spin + (m.w - 1) * (spin - m.s0) + 0.3 * Math.sin(t * 0.7 * m.fq + 3 * m.sd);
+        const rr = A * m.rho * (0.92 + 0.08 * Math.sin(t * 1.3 * m.fq + 5 * m.sd));
+        const l = rr * Math.cos(th), h = rr * Math.sin(th);
+        const tx_ = ax[0] - ax[3] * l, ty_ = ax[1] + ax[2] * l;
+        const ox = m.x, oy = m.y, k = 1 - Math.exp(-dt / 0.06);
+        m.x += (tx_ - m.x) * k; m.y += (ty_ - m.y) * k;
+        if (dt > 0) { m.vx += ((m.x - ox) / dt - m.vx) * 0.5; m.vy += ((m.y - oy) / dt - m.vy) * 0.5; }
+        m.tx = ax[2]; m.ty = ax[3];
+        const r = m.r0 * fade; m.r = r;
+        if (r < 0.2) continue;
+        const zz = ax[6] + 0.8 * (rr > 0.5 ? h / rr : 0) * (1 - 0.8 * Math.abs(ax[6]));
+        let sx = m.vx * CFG.streak, sy = m.vy * CFG.streak; const sl = Math.hypot(sx, sy), mx = r * 1.6; if (sl > mx) { sx *= mx / sl; sy *= mx / sl; }
+        (zz >= 0 ? L1 : L0).push([h, m.x, m.y, r, sx, sy, A + h + r, Math.min(1, Math.max(0, 0.5 + 0.5 * h / Math.max(rr, 0.5 * r)))]);
+        B[0] = Math.min(B[0], m.x - r - 4); B[1] = Math.min(B[1], m.y - r - 4); B[2] = Math.max(B[2], m.x + r + 4 + 0.6 * (A + h + r)); B[3] = Math.max(B[3], m.y + r + 4 + 0.6 * (A + h + r));
+      }
+      return;
+    }
+    for (const m of SW.m) {
+      if (m.dying) m.dying += dt;
+      m.g = Math.min(1, m.g + dt / 0.3);
+      if (m.kind === 1) { m.u += (m.ut + 0.012 * Math.sin(t * 1.7 + 11 * m.sd) - m.u) * a1; m.ph += wrapA(m.pt - m.ph) * a1; }
+      let rho = m.rho, th;
+      if (lk === 'swarm') {
+        m.psi += dt * m.vp; m.a += dt * (E.om || 0) * 0.35 * m.w;
+        m.u = Math.min(0.985, Math.max(0.015, m.cu + m.au * Math.cos(m.psi)));
+        rho = Math.max(0.08, m.cr + m.ar * Math.sin(m.psi)) * (0.5 + 0.6 * m.u);   // a funnel: narrow at the head
+      }
+      const ax = axAt(nd, m.u), A = ax[4];
+      if (lk === 'swarm') th = m.arm + ax[5] + spin * (0.92 + 0.16 * m.sd) + 0.35 * Math.sin(t * m.fq + 6.283 * m.sd);
+      else if (m.kind === 1) { th = m.ph + ax[5] + spin; rho = 1 + 0.05 * Math.sin(t * 2.3 + 9 * m.sd); }
+      else th = 2 * Math.PI * m.st / Math.max(2, SW.ns) + m.da + ax[5] + spin * m.w;
+      const l = A * rho * Math.cos(th), h = A * rho * Math.sin(th);
+      const tx_ = ax[0] - ax[3] * l, ty_ = ax[1] + ax[2] * l;
+      const ox = m.x, oy = m.y, k = 1 - Math.exp(-dt / m.lag);
+      m.x += (tx_ - m.x) * k; m.y += (ty_ - m.y) * k;
+      if (dt > 0) { m.vx += ((m.x - ox) / dt - m.vx) * 0.5; m.vy += ((m.y - oy) / dt - m.vy) * 0.5; }
+      m.tx = ax[2]; m.ty = ax[3];
+      // size
+      let r;
+      if (m.kind === 1) r = (lk === 'beads' ? SW.rB * (0.88 + 0.24 * m.sd) : (0.4 + 0.25 * m.sd) * rb) * (0.55 + 0.45 * Math.min(1, 2.2 * A / Aopen + 0.25));
+      else r = rb * m.rs * (lk === 'swarm' ? 1.15 - 0.35 * m.u : 1);
+      const grow = m.g * m.g * (3 - 2 * m.g), die = m.dying ? Math.max(0, 1 - m.dying / 0.16) : 1;
+      r *= grow * die * Math.pow(Math.max(0.05, m.vol), 0.4) * fade * (1 + 0.14 * h / Aopen);
+      m.r = r;
+      if (r < 0.2) continue;
+      // depth: its side of the coil decides where the axis is between over and under
+      const zz = ax[6] + 0.8 * (A > 0.5 ? h / (A * rho) : 0) * (1 - 0.8 * Math.abs(ax[6]));
+      let sx = 0, sy = 0;
+      if (lk === 'dust' && m.kind === 0) { const ks = 0.012; sx = m.vx * ks; sy = m.vy * ks; const sl = Math.hypot(sx, sy), mx = r * 3; if (sl > mx) { sx *= mx / sl; sy *= mx / sl; } }
+      (zz >= 0 ? L1 : L0).push([h, m.x, m.y, r, sx, sy, A + h + r, Math.min(1, Math.max(0, 0.5 + 0.5 * h / Math.max(A * rho, 0.5 * r)))]);
+      B[0] = Math.min(B[0], m.x - r - 4); B[1] = Math.min(B[1], m.y - r - 4); B[2] = Math.max(B[2], m.x + r + 4 + 0.6 * (A + h + r)); B[3] = Math.max(B[3], m.y + r + 4 + 0.6 * (A + h + r));
+    }
+    SW.m = SW.m.filter(q => !(q.dying > 0.16));
   }
   // ---- each frame: attention, the dissolve, the particles, the creature's motion and look ----
   // how fast the front moves to eat (or rebuild) ink at a steady rate (area per s); quick before it reaches the ink
@@ -2435,7 +2782,10 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
         if (d.mode === 1) turnBack(d);
         d.mode = 0; d.dwell += dt;
         const rem = d.Af - areaAt(d, d.R);
-        const R1 = Math.min(d.Rf, d.R + dt * frontV(d, d.R, d.Af / CFG.drainTime) * ss01(0, 0.3, d.dwell) * (0.1 + 0.9 * ss01(0, 0.12 * d.Af, rem)));
+        // (dissolving the whole letter the front runs on at full speed to the very end, so the last of it goes crisply and no
+        // thin outline is left lingering at the far tips; easing to a stop is only for a floor short of the whole letter)
+        const ease = CFG.floor >= 1 ? 1 : 0.1 + 0.9 * ss01(0, 0.12 * d.Af, rem);
+        const R1 = Math.min(d.Rf, d.R + dt * frontV(d, d.R, d.Af / CFG.drainTime) * ss01(0, 0.3, d.dwell) * ease);
         if (R1 > d.R) { emit(d, d.R, R1, false); d.R = d.RL = R1; }
       }
       // rebuilding: of the letters not touched, the ones that began dissolving first come back first. A launch front runs a
@@ -2495,7 +2845,8 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     SB.rb = Math.max(2.5, Eu ? Eu.Rm : NZ.rb);
     SB.ke = Math.max(0.8, 0.22 * SB.rb);
     dBox[0] = dBox[1] = 1e9; dBox[2] = dBox[3] = -1e9; nEel = 0;
-    if (Eu && Eu.nodes.length && !SB.hide && Eu.Lb > 0.4 * CFG.bead * NZ.rb) {
+    if (SW.on) { const ok = Eu && Eu.nodes.length && !SB.hide; if (!ok) { SW.m = []; SW.acc = 0; SW.debt = 0; SW.donor = null; } swStep(ok ? Eu : null, dt); }
+    if (Eu && Eu.nodes.length && !SB.hide && Eu.Lb > 0.4 * CFG.bead * NZ.rb && !SW.on) {
       const nd = Eu.nodes, m = (Eu.grow || 0) + 1.6 * U;
       for (let i = 0; i < nd.length; i++) {
         eelU.set([nd[i][0], nd[i][1], nd[i][8] || NZ.rb, nd[i][5]], i * 4);
@@ -2542,7 +2893,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, letTex);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 1, 256, 1, gl.RGBA, gl.FLOAT, row1);
   }
-  const partsOn = () => PT.list.length > 0 && !noFX && !fxBroken;
+  const partsOn = () => !SW.on && PT.list.length > 0 && !noFX && !fxBroken;
   function splat(t, parts) {
     const [bx, by, bw, bh] = L.box;
     // (the transition's field is only redrawn when it has something in it, or must be emptied)
@@ -2569,8 +2920,33 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     }
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   }
+  function beadPass(now) {
+    allocBeads();
+    gl.useProgram(bprog);
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.uniform2f(BU.uView, W, H); gl.uniform1f(BU.uDpr, canvas.width / W); gl.uniform1f(BU.uHpx, canvas.height); gl.uniform1f(BU.uT, now / 1000);
+    gl.bindVertexArray(bvao); gl.bindBuffer(gl.ARRAY_BUFFER, bbuf);
+    gl.clearColor(0, 0, 0, 0);
+    gl.enable(gl.BLEND);
+    // shadows and hairlines: the strongest wins
+    gl.bindFramebuffer(gl.FRAMEBUFFER, bFbo[2]); gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.blendEquation(gl.MAX); gl.blendFunc(gl.ONE, gl.ONE);
+    if (SW.nS) { gl.uniform1i(BU.uMode, 1); gl.bufferData(gl.ARRAY_BUFFER, SW.bS.subarray(0, SW.nS * 8), gl.STREAM_DRAW); gl.drawArrays(gl.POINTS, 0, SW.nS); }
+    if (SW.nO) { gl.uniform1i(BU.uMode, 2); gl.bufferData(gl.ARRAY_BUFFER, SW.bO.subarray(0, SW.nO * 8), gl.STREAM_DRAW); gl.drawArrays(gl.POINTS, 0, SW.nO); }
+    // the beads, back to front
+    gl.blendEquation(gl.FUNC_ADD); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.uniform1i(BU.uMode, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, bFbo[0]); gl.clear(gl.COLOR_BUFFER_BIT);
+    if (SW.nO) { gl.bufferData(gl.ARRAY_BUFFER, SW.bO.subarray(0, SW.nO * 8), gl.STREAM_DRAW); gl.drawArrays(gl.POINTS, 0, SW.nO); }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, bFbo[1]); gl.clear(gl.COLOR_BUFFER_BIT);
+    if (SW.nU) { gl.bufferData(gl.ARRAY_BUFFER, SW.bU.subarray(0, SW.nU * 8), gl.STREAM_DRAW); gl.drawArrays(gl.POINTS, 0, SW.nU); }
+    gl.disable(gl.BLEND); gl.bindVertexArray(null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  }
   function render(now, act) {
     const [bx, by, bw, bh] = L.box;
+    const pb = SW.on && (SW.nO + SW.nU) > 0 && !noFX && !fxBroken;
+    if (pb) beadPass(now);
     gl.useProgram(prog);
     gl.viewport(0, 0, canvas.width, canvas.height);
     gl.activeTexture(gl.TEXTURE5); gl.bindTexture(gl.TEXTURE_2D, fTex0);
@@ -2596,6 +2972,9 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     gl.uniform1f(U.uPartSz, CFG.sz); gl.uniform1f(U.uPartR, Math.max(1, CFG.pR * Un));
     gl.uniform4fv(U.uEel, eelU); gl.uniform4fv(U.uEel2, eel2U); gl.uniform4fv(U.uTube, tubeU); gl.uniform4fv(U.uTg, tgU); gl.uniform4fv(U.uDBox, dBox);
     gl.uniform1i(U.uNE, nEel); gl.uniform1f(U.uRb, SB.rb || 10); gl.uniform1f(U.uKE, SB.ke || 2);
+    gl.uniform1f(U.uPB, pb ? 1 : 0); gl.uniform4fv(U.uPBox, SW.box);
+    for (let i = 0; i < 3; i++) { gl.activeTexture(gl.TEXTURE10 + i); gl.bindTexture(gl.TEXTURE_2D, bTex[i]); }
+    gl.uniform1i(U.uBO, 10); gl.uniform1i(U.uBU, 11); gl.uniform1i(U.uBS, 12);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
   function simStep(dt) {
@@ -2642,9 +3021,10 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
   function rebuild() {
     if (innerWidth < 50 || innerHeight < 50) return;
     layout();
-    DR.clear(); PT.list = []; SB.act = null; SB.eel = null;   // the letters were rebuilt: start clean
+    DR.clear(); PT.list = []; SB.act = null; SB.eel = null; SW.m = []; SW.nO = SW.nU = SW.nS = 0;   // the letters were rebuilt: start clean
     canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
     build();
+    if (!noFX) allocBeads();
     needleBuild();
   }
   while (innerWidth < 50 || innerHeight < 50) await new Promise(r => requestAnimationFrame(r));
@@ -2682,7 +3062,9 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     window.__hold = (v = true) => { simHold = v; };
     window.__hide = v => { SB.hide = v; };
     window.__draw = () => new Promise(r => { wantFrame = true; requestAnimationFrame(() => requestAnimationFrame(r)); });
+    window.__sw = () => ({ io: [+(SW.inA||0).toFixed(1), +(SW.outA||0).toFixed(1), +(SW.debt||0).toFixed(1), +(SW.acc||0).toFixed(2)], n: SW.m.length, nO: SW.nO, nU: SW.nU, ns: SW.ns, rB: +(SW.rB || 0).toFixed(2), vol: +SW.m.reduce((a, q) => a + q.vol, 0).toFixed(1), mL: SB.eel ? +(SB.eel.mL / memA()).toFixed(1) : 0, box: [...SW.box].map(v => Math.round(v)) });
     window.__m2 = () => { const E = SB.eel; return { mode: E ? E.mode : '-', Lb: E ? +E.Lb.toFixed(1) : 0, om: E ? +(E.om || 0).toFixed(1) : 0, np: PT.list.length, dr: [...DR.values()].map(d => d.g.ch + ':' + (areaAt(d, d.R) / d.A).toFixed(2) + (d.mode ? 'r' : 'd')).join(' ') }; };
+    window.__DRm = () => DR;
     window.__dr = () => [...DR.values()].map(d => ({ ch: d.g.ch, li: d.g.li, f: +(areaAt(d, d.R) / d.A).toFixed(3), fl: +(areaAt(d, d.RL) / d.A).toFixed(3), mode: d.mode, R: +(d.R - d.R0).toFixed(1) }));
     // fixed-step sequences: __run(secs, [[t, x, y] | [t, -1]]) steps the simulation at 60 Hz with a scripted pointer, and
     // moves the shader's clock with it (so a frame rendered with __draw() is what a 60 fps screen would show at that time)
