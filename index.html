@@ -104,7 +104,8 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
   function setFont(ctx, f) { ctx.font = f.font; if ('letterSpacing' in ctx) ctx.letterSpacing = f.ls + 'px'; curSx = f.sx || 1; }
   function layout() {
     W = innerWidth; H = innerHeight;
-    dpr = Math.min(devicePixelRatio || 1, 1.5);
+    // (at most about 5.2 million canvas pixels: a 5K or 4K screen draws a little below its full resolution rather than slowly)
+    dpr = Math.max(1, Math.min(devicePixelRatio || 1, 1.5, Math.sqrt(5.2e6 / (innerWidth * innerHeight))));
     const narrow = W < 700;
     const pad = Math.max(26, W * 0.07);
     const m = document.createElement('canvas').getContext('2d');
@@ -758,8 +759,9 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
   const trR = () => { trS = (trS * 16807) % 2147483647; return (trS - 1) / 2147483646; };
   // a letter's front: seed, start and end time, appear (+1) or leave (-1); returns the time it passes a point
   function setFront(g, mode, sx, sy, t0, t1, amp) {
-    const I = g.ink, fl = g.li; let lo = 1e9, hi = -1e9;
-    for (let i = 0; i < I.x.length; i++) { const e = eTrJ(I.x[i], I.y[i], sx, sy, amp, fl); if (e < lo) lo = e; if (e > hi) hi = e; }
+    const I = g.ink, fl = g.li, st = Math.max(1, Math.floor(I.x.length / 1500)); let lo = 1e9, hi = -1e9;   // (a sample of its ink is enough for the front's range)
+    for (let i = 0; i < I.x.length; i += st) { const e = eTrJ(I.x[i], I.y[i], sx, sy, amp, fl); if (e < lo) lo = e; if (e > hi) hi = e; }
+    lo -= st > 1 ? 1.5 : 0; hi += st > 1 ? 1.5 : 0;
     const r2 = (512 + g.li) * 4, r3 = (768 + g.li) * 4;
     let0[r2] = sx; let0[r2 + 1] = sy; let0[r2 + 2] = t0; let0[r2 + 3] = t1;
     let0[r3] = mode; let0[r3 + 1] = lo; let0[r3 + 2] = hi; let0[r3 + 3] = amp;
@@ -775,7 +777,8 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
   }
   function nearestInk(g, x, y) {
     const I = g.ink; let bd = 1e18, bx = g.cx, by = g.cy;
-    for (let i = 0; i < I.x.length; i += 3) { const d = (I.x[i] - x) ** 2 + (I.y[i] - y) ** 2; if (d < bd) { bd = d; bx = I.x[i]; by = I.y[i]; } }
+    const st = Math.max(3, Math.floor(I.x.length / 800));
+    for (let i = 0; i < I.x.length; i += st) { const d = (I.x[i] - x) ** 2 + (I.y[i] - y) ** 2; if (d < bd) { bd = d; bx = I.x[i]; by = I.y[i]; } }
     return [bx, by];
   }
   const blockOf = st => st === 1 ? L.nameBox : L.bioBox;
@@ -786,7 +789,8 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     for (let i = 512 * 4; i < 1024 * 4; i++) let0[i] = 0;
     for (const g of L.glyphs) setLetter(g, -1e9, 1e9);
     const rOf = st => st === 1 ? Math.max(1.4, 0.13 * U) : Math.min(1.5, Math.max(0.9, 0.075 * Ub));
-    const spOf = st => (kind === 'write' ? 1.6 : 1) * (st === 1 ? (COARSE ? 9 : 6.5) : (COARSE ? 4.5 : 3.2));
+    // (spacing in the text's own units, so a big screen gets bigger droplets, not more of them)
+    const spOf = st => (kind === 'write' ? 1.6 : 1) * (st === 1 ? (COARSE ? 0.56 : 0.405) * U : (COARSE ? 0.28 : 0.2) * Ub);
     const ampOf = st => st === 1 ? 0.8 * U : 0.25 * Ub;
     const sb = from ? blockOf(from) : null, tb_ = blockOf(to);
     const O = origin ? [origin[0], origin[1]] : L.center.slice();
@@ -1051,7 +1055,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
   uniform float uRb, uKE;
   // the particle creature, drawn in its own passes: uBO beads over the ink, uBU beads under it, uBS (r shadow, g the
   // paper hairline round a bead lying on a stroke); uPB on/off, uPBox where they are
-  uniform sampler2D uBO, uBU, uBS;
+  uniform sampler2D uBB, uBS;
   uniform float uPB;
   uniform vec4 uPBox;
   float gDrop = 0.0, gRip = 0.0, gPart = 0.0;
@@ -1556,8 +1560,8 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
       }
     }
     if (inP) {
-      vec2 tuv = gl_FragCoord.xy / vec2(textureSize(uBO, 0));
-      vec4 S = texture(uBS, tuv), Bo = texture(uBO, tuv), Bu = texture(uBU, tuv);
+      vec2 tuv = gl_FragCoord.xy / vec2(textureSize(uBB, 0));
+      vec4 S = texture(uBS, tuv), Bt = texture(uBB, tuv), Bo = vec4(vec3(Bt.r), Bt.g), Bu = vec4(vec3(Bt.b), Bt.a);
       vec3 pS = paper * (1.0 - 0.2 * S.r);
       // beads under a stroke show on the paper only, a little shaded right at the stroke's edge
       vec3 und = pS * (1.0 - Bu.a) + Bu.rgb * (1.0 - 0.5 * exp(-out_ / 1.6));
@@ -1658,7 +1662,8 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     float cr = pow(max(dot(n, Hw), 0.0), 60.0) * smoothstep(0.0, 0.5, r * uDpr - 0.6);
     float near_ = vQ.z;   // the far side of the coil loses most of its glints
     vec3 col = vec3(0.003) * (1.0 - fr) + envB(R, 3.2, w) * fr * mix(0.12, 1.0, near_) + vec3(1.15) * cr * mix(0.25, 1.0, near_);
-    o = vec4(col * aa, aa);
+    float lum = dot(col, vec3(0.299, 0.587, 0.114));   // (the beads are grey: over and under share one texture, as luminance and cover)
+    o = vec4(lum * aa, aa, lum * aa, aa);
   }`;
   function sh(type, src) {
     const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
@@ -1698,11 +1703,11 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
   const BU = {};
   ['uView', 'uDpr', 'uHpx', 'uT', 'uMode'].forEach(k => BU[k] = gl.getUniformLocation(bprog, k));
   // three canvas-sized layers: beads over the ink, beads under it, shadows and hairlines
-  const bTex = [mkTex(gl.LINEAR), mkTex(gl.LINEAR), mkTex(gl.LINEAR)], bFbo = bTex.map(() => gl.createFramebuffer());
+  const bTex = [mkTex(gl.LINEAR), mkTex(gl.LINEAR)], bFbo = bTex.map(() => gl.createFramebuffer());   // (beads: over in rg, under in ba; shadows and hairlines)
   let bw_ = 0, bh_ = 0;
   function allocBeads() {
     if (bw_ === canvas.width && bh_ === canvas.height) return;
-    bw_ = canvas.width; bh_ = canvas.height;
+    bw_ = canvas.width; bh_ = canvas.height; SW.sc = null;
     bTex.forEach((t, i) => {
       gl.activeTexture(gl.TEXTURE10 + i); gl.bindTexture(gl.TEXTURE_2D, t);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, bw_, bh_, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
@@ -1712,7 +1717,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   }
   const U = {}, SU = {};
-  ['uSdf','uSoft','uId','uLet','uHole','uF0','uF1','uFP','uOrigin','uSize','uDpr','uHpx','uT','uTau','uBusy','uKF','uFreeSz','uFreeR','uKS','uBig','uMouse','uView','uNameW','uDis','uCore','uDr','uDr2','uPart','uKP','uKPm','uPartSz','uPartR','uEel','uEel2','uTube','uTg','uDBox','uNE','uRb','uKE','uBO','uBU','uBS','uPB','uPBox'].forEach(k => U[k] = gl.getUniformLocation(prog, k));
+  ['uSdf','uSoft','uId','uLet','uHole','uF0','uF1','uFP','uOrigin','uSize','uDpr','uHpx','uT','uTau','uBusy','uKF','uFreeSz','uFreeR','uKS','uBig','uMouse','uView','uNameW','uDis','uCore','uDr','uDr2','uPart','uKP','uKPm','uPartSz','uPartR','uEel','uEel2','uTube','uTg','uDBox','uNE','uRb','uKE','uBB','uBS','uPB','uPBox'].forEach(k => U[k] = gl.getUniformLocation(prog, k));
   ['uOrigin','uSize','uFs','uKS','uKF','uKP'].forEach(k => SU[k] = gl.getUniformLocation(sprog, k));
 
   // ---------- state: 0 = nothing, 1 = name, 2 = bio ----------
@@ -3234,23 +3239,32 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     allocBeads();
     gl.useProgram(bprog);
     gl.viewport(0, 0, canvas.width, canvas.height);
-    gl.uniform2f(BU.uView, W, H); gl.uniform1f(BU.uDpr, canvas.width / W); gl.uniform1f(BU.uHpx, canvas.height); gl.uniform1f(BU.uT, now / 1000);
+    const k = canvas.width / W;
+    gl.uniform2f(BU.uView, W, H); gl.uniform1f(BU.uDpr, k); gl.uniform1f(BU.uHpx, canvas.height); gl.uniform1f(BU.uT, now / 1000);
     gl.bindVertexArray(bvao); gl.bindBuffer(gl.ARRAY_BUFFER, bbuf);
     gl.clearColor(0, 0, 0, 0);
+    // only where the beads are: clearing and drawing whole canvas-sized layers every frame is what a big screen pays for
+    const B = SW.box, x0 = Math.max(0, Math.floor(B[0] * k) - 2), x1 = Math.min(canvas.width, Math.ceil(B[2] * k) + 2), y0 = Math.max(0, Math.floor(canvas.height - B[3] * k) - 2), y1 = Math.min(canvas.height, Math.ceil(canvas.height - B[1] * k) + 2);
+    gl.enable(gl.SCISSOR_TEST);
+    // the last frame's region is cleared too, so nothing is left behind where the beads have moved away from
+    const P = SW.sc || [x0, y0, x1, y1], cx0 = Math.min(x0, P[0]), cy0 = Math.min(y0, P[1]), cx1 = Math.max(x1, P[2]), cy1 = Math.max(y1, P[3]);
+    SW.sc = [x0, y0, x1, y1];
     gl.enable(gl.BLEND);
     // shadows and hairlines: the strongest wins
-    gl.bindFramebuffer(gl.FRAMEBUFFER, bFbo[2]); gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, bFbo[1]); gl.scissor(cx0, cy0, Math.max(0, cx1 - cx0), Math.max(0, cy1 - cy0)); gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.scissor(x0, y0, Math.max(0, x1 - x0), Math.max(0, y1 - y0));
     gl.blendEquation(gl.MAX); gl.blendFunc(gl.ONE, gl.ONE);
     if (SW.nS) { gl.uniform1i(BU.uMode, 1); gl.bufferData(gl.ARRAY_BUFFER, SW.bS.subarray(0, SW.nS * 8), gl.STREAM_DRAW); gl.drawArrays(gl.POINTS, 0, SW.nS); }
     if (SW.nO) { gl.uniform1i(BU.uMode, 2); gl.bufferData(gl.ARRAY_BUFFER, SW.bO.subarray(0, SW.nO * 8), gl.STREAM_DRAW); gl.drawArrays(gl.POINTS, 0, SW.nO); }
-    // the beads, back to front
+    // the beads, back to front: those over the ink into r/g, those under it into b/a
     gl.blendEquation(gl.FUNC_ADD); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     gl.uniform1i(BU.uMode, 0);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, bFbo[0]); gl.clear(gl.COLOR_BUFFER_BIT);
-    if (SW.nO) { gl.bufferData(gl.ARRAY_BUFFER, SW.bO.subarray(0, SW.nO * 8), gl.STREAM_DRAW); gl.drawArrays(gl.POINTS, 0, SW.nO); }
-    gl.bindFramebuffer(gl.FRAMEBUFFER, bFbo[1]); gl.clear(gl.COLOR_BUFFER_BIT);
-    if (SW.nU) { gl.bufferData(gl.ARRAY_BUFFER, SW.bU.subarray(0, SW.nU * 8), gl.STREAM_DRAW); gl.drawArrays(gl.POINTS, 0, SW.nU); }
-    gl.disable(gl.BLEND); gl.bindVertexArray(null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, bFbo[0]); gl.scissor(cx0, cy0, Math.max(0, cx1 - cx0), Math.max(0, cy1 - cy0)); gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.scissor(x0, y0, Math.max(0, x1 - x0), Math.max(0, y1 - y0));
+    if (SW.nO) { gl.colorMask(true, true, false, false); gl.bufferData(gl.ARRAY_BUFFER, SW.bO.subarray(0, SW.nO * 8), gl.STREAM_DRAW); gl.drawArrays(gl.POINTS, 0, SW.nO); }
+    if (SW.nU) { gl.colorMask(false, false, true, true); gl.bufferData(gl.ARRAY_BUFFER, SW.bU.subarray(0, SW.nU * 8), gl.STREAM_DRAW); gl.drawArrays(gl.POINTS, 0, SW.nU); }
+    gl.colorMask(true, true, true, true);
+    gl.disable(gl.SCISSOR_TEST); gl.disable(gl.BLEND); gl.bindVertexArray(null);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   }
   function render(now, act) {
@@ -3283,8 +3297,8 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     gl.uniform4fv(U.uEel, eelU); gl.uniform4fv(U.uEel2, eel2U); gl.uniform4fv(U.uTube, tubeU); gl.uniform4fv(U.uTg, tgU); gl.uniform4fv(U.uDBox, dBox);
     gl.uniform1i(U.uNE, nEel); gl.uniform1f(U.uRb, SB.rb || 10); gl.uniform1f(U.uKE, SB.ke || 2);
     gl.uniform1f(U.uPB, pb ? 1 : 0); gl.uniform4fv(U.uPBox, SW.box);
-    for (let i = 0; i < 3; i++) { gl.activeTexture(gl.TEXTURE10 + i); gl.bindTexture(gl.TEXTURE_2D, bTex[i]); }
-    gl.uniform1i(U.uBO, 10); gl.uniform1i(U.uBU, 11); gl.uniform1i(U.uBS, 12);
+    for (let i = 0; i < 2; i++) { gl.activeTexture(gl.TEXTURE10 + i); gl.bindTexture(gl.TEXTURE_2D, bTex[i]); }
+    gl.uniform1i(U.uBB, 10); gl.uniform1i(U.uBS, 11);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
   function simStep(dt) {
