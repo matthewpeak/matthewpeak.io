@@ -51,12 +51,12 @@
 <body>
 <canvas id="c" aria-hidden="true"></canvas>
 <h1 class="sr">Matthew Peak</h1>
-<p class="sr">Software engineer and trader in New York. Previously built OTC derivatives risk systems at Goldman Sachs and co-founded an algorithmic market-making firm. Now building AI agents.</p>
+<p class="sr">Software engineer and trader in New York. Previously built OTC derivatives risk systems at Goldman Sachs and co-founded an algorithmic market-making firm. Now building agents.</p>
 <a class="lk" href="https://github.com/matthewpeak" target="_blank" rel="noopener" aria-label="GitHub">github</a>
 <a class="lk" href="https://www.linkedin.com/in/matthew-peak-450b624b/" target="_blank" rel="noopener" aria-label="LinkedIn">linkedin</a>
 <div class="plain">
   <h1>Matthew Peak</h1>
-  <p>Software engineer and trader in New York. Previously built OTC derivatives risk systems at Goldman Sachs and co-founded an algorithmic market-making firm. Now building AI agents.</p>
+  <p>Software engineer and trader in New York. Previously built OTC derivatives risk systems at Goldman Sachs and co-founded an algorithmic market-making firm. Now building agents.</p>
   <a href="https://github.com/matthewpeak" target="_blank" rel="noopener">github</a> &nbsp;
   <a href="https://www.linkedin.com/in/matthew-peak-450b624b/" target="_blank" rel="noopener">linkedin</a>
 </div>
@@ -69,7 +69,7 @@ addEventListener('error', e => showErr(e.error || e.message));
 addEventListener('unhandledrejection', e => showErr(e.reason));
 (async () => {
   const NAME = 'Matthew Peak';
-  const BIO = 'Software engineer and trader in New York. Previously built OTC derivatives risk systems at Goldman Sachs and co-founded an algorithmic market-making firm. Now building AI agents.';
+  const BIO = 'Software engineer and trader in New York. Previously built OTC derivatives risk systems at Goldman Sachs and co-founded an algorithmic market-making firm. Now building agents.';
   const LINKS = ['github', 'linkedin'];
   // type: Evangelion-style title cards (heavy Japanese mincho, squeezed narrow, all caps) over a terminal mono
   const TYPES = {
@@ -863,6 +863,12 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
       if (sh > 0) { for (const f of fr) { f[3] += sh; f[4] += sh; } fset(); }
     }
     const cx = L.center[0], cy = L.center[1], swirl = from === 2 ? -1 : 1;
+    if (kind === 'direct' && !from) {
+      // the intro gathers out of a few drifting clouds round the name, each condensing in turn as the sweep comes round
+      const K = 8, ex = Math.min((tb_[2] - tb_[0]) / 2 + 40, L.box[2] / 2 - 40), ey = Math.min((tb_[3] - tb_[1]) / 2 + 30, L.box[3] / 2 - 40), mx = L.box[0] + L.box[2] / 2, my = L.box[1] + L.box[3] / 2;
+      TR.cl = [];
+      for (let i = 0; i < K; i++) { const a = (i + 0.5) / K * 6.283 + (trR() - 0.5) * 0.5, d = 0.85 + 0.2 * trR(); TR.cl.push({ x: mx + Math.cos(a) * ex * d, y: my + Math.sin(a) * ey * d, s: 35 + 35 * trR(), t: 0.02 + 0.28 * i / K, tx: -Math.sin(a) * ex, ty: Math.cos(a) * ey }); }
+    }
     if (kind === 'splash' && !from) {
       const Rb = Math.min(L.fs * 0.55, 110), tI = 0.55;
       TR.big = { x: cx, y: cy, R: Rb, tI, tb: [] };
@@ -875,14 +881,21 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
       }
       if (kind === 'direct') {
         if (!from) {
-          // they come in from all round the name, out of the paper's edge of view
-          const a = trR() * 6.283, ex = Math.min((tb_[2] - tb_[0]) / 2 + 50, L.box[2] / 2 - 18), ey = Math.min((tb_[3] - tb_[1]) / 2 + 45, L.box[3] / 2 - 18), d = 0.75 + 0.25 * Math.sqrt(trR());
-          P.x0 = L.box[0] + L.box[2] / 2 + Math.cos(a) * ex * d; P.y0 = L.box[1] + L.box[3] / 2 + Math.sin(a) * ey * d;
-          P.tb = 0.03 + 0.3 * trR(); P.r0 = 0; P.appear = 1; P.ta = Math.max(P.ta, P.tb + 0.5);
+          // from the cloud nearest its letter (mostly), condensing out of nothing, drifting a moment, then away
+          let bc = TR.cl[0], bd = 1e18;
+          for (const c of TR.cl) { const d = Math.hypot(c.x - P.x1, c.y - P.y1) * (0.6 + 0.8 * trR()); if (d < bd) { bd = d; bc = c; } }
+          // (each cloud a wisp drawn out along the ring, not a round puff)
+          const ga = trR() * 6.283, gr = bc.s * Math.sqrt(-2 * Math.log(Math.max(1e-6, trR()))), tl = Math.hypot(bc.tx, bc.ty) || 1, ux = bc.tx / tl, uy = bc.ty / tl;
+          const along = Math.cos(ga) * gr * 2.4, across = Math.sin(ga) * gr * 0.45;
+          [P.x0, P.y0] = keepIn(bc.x + ux * along - uy * across, bc.y + uy * along + ux * across);
+          P.tb = bc.t + 0.14 * trR(); P.tf = P.tb + 0.2 + 0.2 * trR(); P.r0 = 0; P.appear = 1; P.ta = Math.max(P.ta, P.tf + 0.45);
         }
         const dx = P.x1 - P.x0, dy = P.y1 - P.y0, Ld = Math.hypot(dx, dy);
         const side = P.g0 ? (P.g0.li % 2 ? 1 : -1) : (trR() < 0.5 ? 1 : -1);
         P.arc = side * Math.min(0.3 * Ld, 140) * (0.55 + 0.45 * trR());
+        // each its own way: a little S in the curve, a wander, its own size
+        P.s2 = (trR() - 0.5) * 0.5 * Math.abs(P.arc); P.W = 4 + 14 * trR(); P.f1 = 1.5 + 2 * trR(); P.f2 = 1.5 + 2 * trR(); P.p1 = trR() * 6.283; P.p2 = trR() * 6.283;
+        P.j = 0.75 + 0.5 * trR();
       } else if (kind === 'drift') {
         if (!from) { const a = trR() * 6.283, d = 50 + 140 * Math.sqrt(trR()); P.x0 = P.x1 + Math.cos(a) * d; P.y0 = P.y1 + Math.sin(a) * d * 0.7 - 30; P.tb = Math.max(0.02, P.ta - 0.9 - 0.5 * trR()); P.r0 = 0; P.appear = 1; }
         P.W = 25 + 70 * trR(); P.ph = trR() * 6.283; P.w = (trR() < 0.5 ? -1 : 1) * (1.5 + 2.5 * trR()); P.lift = 20 + 50 * trR();
@@ -942,9 +955,20 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     let x, y, z = 0, hgt = 0, r;
     const land = 1 - ez(Math.min(1, Math.max(0, (t - P.ta) / 0.09)));
     if (kind === 'direct') {
-      const u = Math.min(1, (t - P.tb) / (P.ta - P.tb)), s = ez(u), dx = P.x1 - P.x0, dy = P.y1 - P.y0, Ld = Math.hypot(dx, dy) || 1, b = Math.sin(Math.PI * u);
-      x = P.x0 + dx * s - dy / Ld * P.arc * b; y = P.y0 + dy * s + dx / Ld * P.arc * b;
-      r = (P.appear ? P.r1 * ez(Math.min(1, u / 0.25)) : P.r0 + (P.r1 - P.r0) * s); hgt = 10 * b;
+      const t0 = P.tf || P.tb, wob = (a, b) => [Math.sin(P.f1 * t + P.p1) * a, Math.cos(P.f2 * t + P.p2) * b];
+      if (t < t0) {
+        // condensing: grows out of nothing where it is, drifting a little
+        const g = ez((t - P.tb) / (t0 - P.tb)), [wx, wy] = wob(P.W * 0.4, P.W * 0.3);
+        x = P.x0 + wx * g; y = P.y0 + wy * g; r = P.r1 * P.j * g; hgt = 4;
+      } else {
+        const u = Math.min(1, (t - t0) / (P.ta - t0)), s = ez(u), dx = P.x1 - P.x0, dy = P.y1 - P.y0, Ld = Math.hypot(dx, dy) || 1, b = Math.sin(Math.PI * u);
+        const g0 = P.tf ? 1 : 0, [wx, wy] = wob(P.W, P.W * 0.8), wb = P.tf ? Math.max(b, 0.4 * (1 - u)) : b;
+        const off = P.arc * b + P.s2 * Math.sin(2 * Math.PI * u);
+        x = P.x0 + dx * s - dy / Ld * off + wx * wb * (g0 ? 0.4 : 1); y = P.y0 + dy * s + dx / Ld * off + wy * wb * (g0 ? 0.3 : 1);
+        r = (P.appear ? P.r1 : P.r0 + (P.r1 - P.r0) * s) * P.j; hgt = 10 * b;
+      }
+      // it lands with a small splat: spreads a little as it meets the ink, then is part of it
+      r *= 1 + 0.35 * Math.exp(-(((t - P.ta) / 0.03) ** 2));
     } else if (kind === 'drift') {
       const u = Math.min(1, (t - P.tb) / (P.ta - P.tb)), s = u * u * u * (u * (u * 6 - 15) + 10), b = Math.sin(Math.PI * u), a = P.ph + P.w * t;
       x = P.x0 + (P.x1 - P.x0) * s + Math.cos(a) * P.W * b; y = P.y0 + (P.y1 - P.y0) * s + Math.sin(a) * P.W * 0.6 * b - P.lift * b;
@@ -993,7 +1017,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     for (const it of items) {
       if (n >= 6000) break;
       const k = n++ * 8; B[k] = it[0]; B[k + 1] = it[1]; B[k + 2] = it[2]; B[k + 3] = 0; B[k + 4] = it[6] || 0; B[k + 5] = it[7] || 0;
-      B[k + 6] = TR.pen ? Math.min(1, Math.max(0, 0.5 + 0.5 * it[3] / zR)) : 1; B[k + 7] = 0;
+      B[k + 6] = TR.pen ? Math.min(1, Math.max(0, 0.5 + 0.5 * it[3] / zR)) : 1; B[k + 7] = 1;
       if (ns < 6000) { const j = ns++ * 8, hp = it[4]; Sb[j] = it[0] + 0.2 * hp * 0.6; Sb[j + 1] = it[1] + 0.34 * hp * 0.6; Sb[j + 2] = it[2] * 1.3 + 0.12 * hp; Sb[j + 3] = 0; Sb[j + 4] = 0; Sb[j + 5] = 0; Sb[j + 6] = 0; Sb[j + 7] = 0.85 * Math.exp(-hp / (5 * rb)) * Math.min(1, it[2] / (0.25 * rb)); }
     }
     SW.nO = n; SW.nS = ns;
@@ -1106,6 +1130,11 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
         float dis = c3.x > 0.0 ? R - e : e - R;
         float k = big ? 0.2 * uNameW : 0.6;
         restC = sminC(restC, dis, k); restH = sminC(restH, dis, k);
+        // a wet lip rides the front of an arriving letter while it grows: the ink that has just landed swells there
+        if (c3.x > 0.0 && u > 0.0 && u < 1.0 && big) {
+          float lq = (dis - 0.3 * uNameW) / (0.24 * uNameW);
+          rip.x += 0.3 * uNameW * exp(-lq * lq) * ss(-1.0, 2.0, restC - dis) * (1.0 - ss(0.85, 1.0, u));
+        }
         if (restC < -30.0) return vec4(-1e3, -1e3, 0.0, -1.0);
       }
     }
@@ -1613,7 +1642,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     vec2 q = p + s * t;
     float r = vP.z * (1.0 - 0.55 * t), d = length(q);
     if (uMode == 1) { float v = vQ.w * exp(-2.2 * d * d / (r * r + 1e-3)); o = vec4(v, 0.0, 0.0, 0.0); return; }
-    if (uMode == 2) { float v = clamp((r + min(1.6, 0.6 * r) - d) * uDpr + 0.5, 0.0, 1.0); o = vec4(0.0, v, 0.0, 0.0); return; }
+    if (uMode == 2) { if (vQ.w > 0.5) discard; float v = clamp((r + min(1.6, 0.6 * r) - d) * uDpr + 0.5, 0.0, 1.0); o = vec4(0.0, v, 0.0, 0.0); return; }
     float aa = clamp((r - d) * uDpr + 0.5, 0.0, 1.0);
     if (aa <= 0.0) discard;
     vec2 xy = q / max(r, 1e-3);
@@ -1784,7 +1813,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     wob: 0.9,                        // precession amplitude, x open bead radius
     // the particle creature: the body is the particles themselves (look: 'beads' | 'swarm' | 'dust')
     look: 'drops',
-    tr: 'direct',                      // the intro and the name/bio transitions: 'write' | 'drift' | 'splash' | 'direct'
+    tr: 'direct',                    // the intro and the name/bio transitions: 'write' | 'drift' | 'splash' | 'direct'
     dropSpread: 2.2,                  // drops: how far the droplets spread off the axis, x the coil radius
   };
   { try { const q = new URLSearchParams(location.search).get('spread'); if (q) CFG.dropSpread = +q; } catch (e) {} }
@@ -2909,14 +2938,14 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
       p.r = r;
       if (r < 0.2) continue;
       let sx = p.vx * CFG.streak, sy = p.vy * CFG.streak; const sl = Math.hypot(sx, sy), mx = r * 1.6; if (sl > mx) { sx *= mx / sl; sy *= mx / sl; }
-      L1.push([1e3, p.x, p.y, r, sx, sy, 2 * r, 1]);
+      L1.push([1e3, p.x, p.y, r, sx, sy, 2 * r, 1, 1]);   // (a droplet in flight is never parted from the ink by a hairline: it lands in it)
       B[0] = Math.min(B[0], p.x - r - 6); B[1] = Math.min(B[1], p.y - r - 6); B[2] = Math.max(B[2], p.x + r + 6); B[3] = Math.max(B[3], p.y + r + 6);
     }
     if (E) swMembers(E, dt, L0, L1);
     const put = (Ls, buf) => {
       Ls.sort((p, q) => p[0] - q[0]);
       let n = 0;
-      for (const e of Ls) { if (n >= 6000) break; const k = n++ * 8; buf[k] = e[1]; buf[k + 1] = e[2]; buf[k + 2] = e[3]; buf[k + 3] = e[0]; buf[k + 4] = e[4]; buf[k + 5] = e[5]; buf[k + 6] = e[7]; buf[k + 7] = 0; }
+      for (const e of Ls) { if (n >= 6000) break; const k = n++ * 8; buf[k] = e[1]; buf[k + 1] = e[2]; buf[k + 2] = e[3]; buf[k + 3] = e[0]; buf[k + 4] = e[4]; buf[k + 5] = e[5]; buf[k + 6] = e[7]; buf[k + 7] = e[8] || 0; }
       return n;
     };
     SW.nU = put(L0, SW.bU); SW.nO = put(L1, SW.bO); SW.baseO = SW.nO;
