@@ -1353,6 +1353,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     floor: 1.0,                      // the most of a letter that dissolves (fraction of its ink): the whole letter
     drainTime: 6.0,                  // s for a touched letter to dissolve to its floor
     refillTime: 3.4,                 // s for a letter to rebuild from its floor
+    pourK: 0.045,                    // last of the creature pouring home: at most this x letter area x e^(mass/0.1) per s
     refillPar: 2,                    // letters rebuilding at once (when more than two wait)
     vFront: 7.0,                     // fastest the front moves while eating, x U per s
     vLead: 30.0,                     // ... and before it reaches the ink, x U per s
@@ -2442,9 +2443,16 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
       const wait = [...DR.values()].filter(d => d.g !== g && d.RL > d.R0).sort((a, b) => a.t0 - b.t0);
       const par = wait.length > 2 ? CFG.refillPar : 1;
       for (const d of DR.values()) if (d.g !== g && d.mode === 0) { d.mode = 1; d.dwell = 0; d.acc = 0; d.hist = [[SB.t, d.RL]]; }
+      // with nothing touched the creature is pouring itself back: its last stretch goes slower, so the body unwinds into
+      // the letters at a steady pace to the very end of its tail instead of being left as a blob that is then dropped
+      let pour = 1;
+      if (!g && SB.eel && wait.length) {
+        const f = Math.max(0, SB.eel.mL) / NZ.mref, base = par * wait[0].Af / CFG.refillTime;
+        pour = Math.min(1, CFG.pourK * NZ.mref * Math.exp(f / 0.1) / base);
+      }
       wait.slice(0, par).forEach(d => {
         d.dwell += dt;
-        const R1 = Math.max(d.R0, d.RL - dt * frontV(d, d.RL, d.Af / CFG.refillTime) * ss01(0, 0.3, d.dwell));
+        const R1 = Math.max(d.R0, d.RL - dt * pour * frontV(d, d.RL, d.Af / CFG.refillTime) * ss01(0, 0.3, d.dwell));
         emit(d, R1, d.RL, true); d.RL = R1; d.hist.push([SB.t, d.RL]);
       });
       // each rebuilding letter's front follows its launch front, one flight behind, and the letter is whole again once
@@ -2474,7 +2482,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     const E = SB.eel;
     if (E && !busy) {
       E.mass = mass;
-      E.mL += (mass - E.mL) * (1 - Math.exp(-dt / 0.45));   // size follows mass smoothly
+      E.mL = mass < E.mL ? mass : E.mL + (mass - E.mL) * (1 - Math.exp(-dt / 0.45));   // grows smoothly; gives up ink exactly as it leaves
       if (massL <= 0 && E.mL < 2 && !PT.list.some(p => p.k === 0)) SB.eel = null;
     }
     // motion, at 120 Hz
