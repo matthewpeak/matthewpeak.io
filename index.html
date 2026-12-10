@@ -1844,6 +1844,8 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
   // every knob in one place, for live tuning. U = the name's unit (font size x 0.06, about 16 px at 1280 wide)
   const CFG = {
     speed: 2.0,                      // the creature's clock (2x Needle)
+    motion: 'needle',                // how the creature moves: 'needle' (threads the letters) | 'firefly' | 'ribbon' | 'halo'
+    flair: 'ribbon',                // threading the letters, how it carries itself: '' (as before) | 'firefly' | 'ribbon'
     // the dissolve
     floor: 1.0,                      // the most of a letter that dissolves (fraction of its ink): the whole letter
     drainTime: 6.0,                  // s for a touched letter to dissolve to its floor
@@ -2304,7 +2306,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
   function eelSize(E) {
     const m = Math.max(0, E.mL), on = ss01(0, 40, m), f = m / NZ.mref;
     E.Rm = NZ.rb * (0.55 + 0.45 * Math.min(1, Math.sqrt(f / 0.5))) * (0.5 + 0.5 * on);
-    E.Lb = Math.max(2.2 * E.Rm, NZ.lmax * (1 - Math.exp(-f / 0.1))) * on;
+    E.Lb = Math.max(2.2 * E.Rm, NZ.lmax * (1 - Math.exp(-f / 0.1))) * on * (CFG.flair ? 0.75 : 1);
   }
   function mkEel(d) {
     const hd = Math.atan2(d.vy, d.vx);
@@ -2327,15 +2329,58 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     return dir > 0 ? { rim: chP(c, c.a0 - rimD), pre: chP(c, c.a0 - preD), hd: Math.atan2(c.uy, c.ux) }
                    : { rim: chP(c, c.b1 + rimD), pre: chP(c, c.b1 + preD), hd: Math.atan2(-c.uy, -c.ux) };
   }
+  // where its interest is: the pointer; under flair, once the pointer has gone, the letter it is pouring itself back into
+  // (so it plays its way home through the letters instead of idling on the paper)
+  function focus(E) {
+    if (SB.act || !CFG.flair) return [att.x, att.y];
+    let h = null; for (const d of DR.values()) if (d.mode === 1 && (!h || d.t0 < h.t0)) h = d;
+    return h ? [h.g.cx, h.g.cy] : [E.hx, E.hy];
+  }
   function gateUtil(G, E) {
     const c = G.chords.find(wallsOk); if (!c) return [0, null];
-    const sg = 0.5 * capOf(), d = Math.hypot(att.x - G.mid[0], att.y - G.mid[1]);
+    // (flair: the longer the pointer rests, the further afield it is curious; a gate it has just used, and a letter it
+    // has just played round, stay dull for a while, so it moves on instead of circling one place)
+    const [fx, fy] = focus(E), sg = 0.5 * capOf() * (CFG.flair ? 1 + 2.4 * ss01(0.8, 7, E.bored || 0) : 1), d = Math.hypot(fx - G.mid[0], fy - G.mid[1]);
     let u = Math.exp(-d * d / (2 * sg * sg));
-    if (G !== E.gate) u *= 1 - 0.6 * Math.exp(-(SB.t - G.tUsed) / 20);   // somewhere it has just been is less interesting
+    if (CFG.flair) {
+      if (G !== E.gate) u *= 1 - 0.85 * Math.exp(-(SB.t - G.tUsed) / 14);
+      const lv = (E.lv || {})[G.li]; if (lv !== undefined && G !== E.gate) u *= 1 - 0.75 * Math.exp(-(SB.t - lv) / 12);
+      else if (lv === undefined) u *= 1.35;   // a letter it has not played with yet is the most interesting of all
+    } else if (G !== E.gate) u *= 1 - 0.6 * Math.exp(-(SB.t - G.tUsed) / 20);   // somewhere it has just been is less interesting
     u *= Math.exp(-Math.hypot(E.hx - G.mid[0], E.hy - G.mid[1]) / 350);
     u *= 1 - 0.5 * drainedFrac(G.li);   // a letter being drained is poorer ground
     if (!G.alt) u *= 0.65;
     return [u, c];
+  }
+  // (flair: not always the single best: one of the good ones, the better the likelier)
+  function pickGate(E, skip) {
+    if (!CFG.flair) return bestGate(E, skip);
+    const C = []; let mx = 0;
+    for (const G of NZ.gates) { if (G === skip) continue; const [u, c] = gateUtil(G, E); if (c && u > 0) { C.push({ G, c, u }); mx = Math.max(mx, u); } }
+    const K = C.filter(o => o.u > 0.12 * mx); if (!K.length) return null;
+    let tot = 0; for (const o of K) tot += o.u * o.u;
+    let r = rnd() * tot; for (const o of K) { r -= o.u * o.u; if (r <= 0) return o; }
+    return K[K.length - 1];
+  }
+  // (flair: now and then it leaves the letters for a swim over open paper, curling as it goes, then comes back to play)
+  function excursion(E) {
+    const G = NZ.g, cap = capOf(); let best = null, bs = -1e9;
+    for (let k = 0; k < 16; k++) {
+      const a = rnd() * 6.283, d = cap * (0.6 + 0.7 * rnd()), x = E.hx + Math.cos(a) * d, y = E.hy + Math.sin(a) * d;
+      if (x < 40 || y < 40 || x > W - 40 || y > H - 40 || !reachAt(x, y)) continue;
+      const cl = -gD(x, y); if (cl < 3 * NZ.rb) continue;
+      // (a short swoop over the paper that comes back in beside a letter: clear of the ink, but not far from it)
+      const da = Math.hypot(x - att.x, y - att.y), s = -Math.abs(cl - 5 * NZ.rb) / (5 * NZ.rb) - 0.6 * Math.max(0, da / (2 * cap) - 1) + 0.3 * rnd();
+      if (s > bs) { bs = s; best = [x, y]; }
+    }
+    if (!best) return false;
+    costGrid();
+    const path = astar(E.hx, E.hy, best[0], best[1]); if (!path) return false;
+    let pts = pursue(E.hx, E.hy, E.hd, path, { la: 1.1 * NZ.rmin }); if (!pts.length) return false;
+    pts = addFlair(E, pts, 1.0 * NZ.rmin);
+    trkCut(E); E.s1 = trkAdd(E, pts, zTravel(pts, trkAt(E, E.sh)[2], 1));
+    E.mode = 'go'; E.tm = 0; E.next = 'decide'; E.gate = null; E.ch = null; E.lastExc = SB.t;
+    return true;
   }
   function bestGate(E, skip) {
     let best = null, bu = 0, bc = null;
@@ -2357,14 +2402,83 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     const a0 = Math.atan2(path[1][1] - E.hy, path[1][0] - E.hx);
     return { path, cost: len + 4 * ink + 1.6 * NZ.rmin * Math.abs(wrapA(a0 - E.hd)) };
   }
+  // ---- flair: loops thrown into its way over open paper ----
+  // a full circle of radius r leaving the path at point i and coming back onto it there, same heading (side +1 left)
+  function loopAt(pts, i, r, side) {
+    const p = pts[i], q = pts[Math.min(pts.length - 1, i + 1)], o = pts[Math.max(0, i - 1)];
+    const a = Math.atan2(q[1] - o[1], q[0] - o[0]), nx = -Math.sin(a) * side, ny = Math.cos(a) * side, cx = p[0] + nx * r, cy = p[1] + ny * r;
+    const m = Math.max(12, Math.round(2 * Math.PI * r / 2)), out = [];
+    for (let k = 1; k < m; k++) { const f = side * 2 * Math.PI * k / m, dx = p[0] - cx, dy = p[1] - cy; out.push([cx + dx * Math.cos(f) - dy * Math.sin(f), cy + dx * Math.sin(f) + dy * Math.cos(f)]); }
+    return out;
+  }
+  // a loop is fine if it stays on the page and is mostly over open paper (where it crosses a stroke it goes under it, as
+  // anywhere else, so a loop may dip under a letter's edge)
+  const FL = { tries: 0, ok: 0 };
+  const loopFree = (L_, fmax = 0.6) => {
+    FL.tries++; let n = 0;
+    const G = NZ.g;
+    for (const [x, y] of L_) {
+      if (x < 8 || y < 8 || x > W - 8 || y > H - 8) return false;
+      const i = (x - G.x0) / G.ST, j = (y - G.y0) / G.ST;
+      if (i < 1 || j < 1 || i > G.gw - 2 || j > G.gh - 2) continue;   // beyond the letters' grid: open paper
+      if (-gD(x, y) < NZ.rb + 2) n++;
+    }
+    const ok = n <= fmax * L_.length; if (ok) FL.ok++; return ok;
+  };
+  function addFlair(E, pts, tailKeep) {
+    if (!CFG.flair || pts.length < 4) return pts;
+    const U = nameU(), cum = [0];
+    for (let i = 1; i < pts.length; i++) cum.push(cum[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]));
+    const tot = cum[cum.length - 1], end = tot - tailKeep, at = s => { let i = 0; while (i < cum.length - 1 && cum[i] < s) i++; return i; };
+    const ins = [];   // [index, loop points]
+    const side0 = () => { const ax = att.x - E.hx, ay = att.y - E.hy, a = E.hd; return (-Math.sin(a) * ax + Math.cos(a) * ay) >= 0 ? 1 : -1; };
+    if (CFG.flair === 'firefly') {
+      // one loop-the-loop now and then, somewhere in the middle of a stretch of open paper
+      const r = 1.6 * U;
+      if (end > 2.5 * r && rnd() < 0.8) for (const f of [0.45, 0.3, 0.6, 0.2]) {
+        const i = at(Math.min(end, Math.max(1.2 * r, f * tot))); let done = false;
+        for (const sd of [side0(), -side0()]) { const L_ = loopAt(pts, i, r, sd); if (loopFree(L_)) { ins.push([i, L_]); done = true; break; } }
+        if (done) break;
+      }
+    } else if (CFG.flair === 'ribbon') {
+      // small loops along the way, uneven (sizes, gaps, the odd one left out, now and then the other way round), like a
+      // hand-drawn flourish rather than a spring
+      const r = 1.2 * U; E.rh = rnd() < 0.7 ? -(E.rh || 1) : (E.rh || 1);
+      let nl = 0;
+      for (let s = (1.2 + 1.5 * rnd()) * r; s < end && nl < 2; s += r * (2.4 + 3.6 * rnd())) {
+        if (rnd() < 0.35) continue;
+        nl++;
+        const i = at(s), L_ = loopAt(pts, i, r * (0.65 + 0.7 * rnd()), rnd() < 0.15 ? -E.rh : E.rh); if (loopFree(L_)) ins.push([i, L_]);
+      }
+    }
+    if (!ins.length) return pts;
+    const out = []; let j = 0;
+    for (let i = 0; i < pts.length; i++) { out.push(pts[i]); while (j < ins.length && ins[j][0] === i) { out.push(...ins[j][1], pts[i]); j++; } }
+    return out;
+  }
+  // with nobody attending: small idle loops on open paper while it pours itself home
+  function idlePlan(E) {
+    const U = nameU(), r = (CFG.flair === 'ribbon' ? 1.3 : 1.8) * U, pts = [[E.hx, E.hy], [E.hx + Math.cos(E.hd) * 2, E.hy + Math.sin(E.hd) * 2]];
+    for (const sd of rnd() < 0.5 ? [1, -1] : [-1, 1]) {
+      const L_ = loopAt(pts, 0, r, sd);
+      if (!loopFree(L_)) continue;
+      const path = CFG.flair === 'ribbon' ? [...L_, pts[0], ...loopAt(pts, 0, r, -sd).filter(() => true)] : L_;
+      if (CFG.flair === 'ribbon' && !loopFree(path)) continue;
+      trkCut(E); E.s0 = E.sh; E.s1 = trkAdd(E, [...path, pts[0]], path.concat([pts[0]]).map(() => 1));
+      E.mode = 'idle'; E.tm = 0; return true;
+    }
+    E.tm = -0.3;   // (no room here: look again in a moment)
+    return false;
+  }
   function goTo(E, c, dir, then, route) {   // travel along the paper to a gate's rim, arriving lined up with it
     if (!route) { costGrid(); route = routeTo(E, c, dir); }
     if (!route) return false;
     const path = route.path;
-    const lam = 0.62 * Math.max(NZ.lmax * 0.6, E.Lb), amp = 0.22;
+    const lam = 0.62 * Math.max(NZ.lmax * 0.6, E.Lb), amp = CFG.flair ? 0 : 0.22;   // (flair: no slither)
     const wave = (s, rem) => amp * Math.sin(6.283 * s / lam) * ss01(0, 0.5 * lam, s) * ss01(1.2 * NZ.rmin, 2.4 * NZ.rmin + 0.4 * lam, rem);
-    const pts = pursue(E.hx, E.hy, E.hd, path, { wave });
+    let pts = pursue(E.hx, E.hy, E.hd, path, { wave });
     if (!pts.length) return false;
+    pts = addFlair(E, pts, 3 * NZ.rmin);
     const z1 = G_zFirst(c, dir);
     trkCut(E); E.s1 = trkAdd(E, pts, zTravel(pts, trkAt(E, E.sh)[2], z1));
     E.v = Math.max(0, E.vm || 0);
@@ -2398,7 +2512,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     trkCut(E); E.s0 = E.sh; E.s1 = trkAdd(E, pts, zs);
     const S = E.s1 - E.s0;
     // ~2.4 s for the head's pass; a young, short body goes through more slowly
-    E.T = 2.4 * Math.min(1.4, Math.max(0.85, Math.sqrt(S / 110))) * (1 + 1.0 * (1 - Math.min(1, E.Lb / (0.4 * NZ.lmax))));
+    E.T = 2.4 * Math.min(1.4, Math.max(0.85, Math.sqrt(S / 110))) * (1 + 1.0 * (1 - Math.min(1, E.Lb / (0.4 * NZ.lmax)))) * (CFG.flair ? 0.7 : 1);
     E.mode = 'pass'; E.tm = 0; E.final = final;
     G.par = -G.par; E.gate = G;
     return true;
@@ -2427,13 +2541,14 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     if (!path) path = [[E.hx, E.hy], best];
     // sometimes it goes in two or three short, decided legs instead of one curve
     let o = { la: 1.1 * NZ.rmin };
-    if (rnd() < 0.5 && path.length === 2) {
+    if (!CFG.flair && rnd() < 0.5 && path.length === 2) {
       const [ax, ay] = path[0], [bx, by] = path[1], l = Math.hypot(bx - ax, by - ay), nx = -(by - ay) / l, ny = (bx - ax) / l, m = rnd() < 0.5 ? 1 : 2, sgn = rnd() < 0.5 ? 1 : -1;
       const mid = []; for (let i = 1; i <= m; i++) { const u = i / (m + 1), w = (i % 2 ? 1 : -1) * sgn * 0.45 * NZ.rmin; mid.push([ax + (bx - ax) * u + nx * w, ay + (by - ay) * u + ny * w]); }
       path = [path[0], ...mid, path[1]]; o = { la: 0.55 * NZ.rmin, k: 1.5 };
     }
-    const pts = pursue(E.hx, E.hy, E.hd, path, o);
+    let pts = pursue(E.hx, E.hy, E.hd, path, o);
     if (!pts.length) { E.mode = 'still'; E.tm = 0; return; }
+    pts = addFlair(E, pts, 1.5 * NZ.rmin);
     trkCut(E); E.s0 = E.sh; E.s1 = trkAdd(E, pts, zTravel(pts, trkAt(E, E.sh)[2], 1));
     E.T = Math.min(3.6, Math.max(2.2, 2.7 * Math.sqrt((E.s1 - E.s0) / 130)));
     E.v = Math.max(0, E.vm || 0); E.mode = 'wd'; E.tm = 0;
@@ -2489,7 +2604,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     return true;
   }
   function decide(E, skip) {
-    if (!SB.act) { withdrawPlan(E); return; }
+    if (!SB.act && !CFG.flair) { withdrawPlan(E); return; }
     {
       // already standing in a gate's gap (born in a counter, or in the bay between two strokes): the way out is the
       // first stitch, through the wall ahead
@@ -2507,7 +2622,8 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
         if (passPlan(E, !altChord(best), true)) return;
       }
     }
-    const b = bestGate(E, skip);
+    if (CFG.flair && SB.act && reachAt(E.hx, E.hy) && SB.t - (E.lastExc || -1e9) > 7 && rnd() < 0.1 + 0.12 * ss01(2, 8, E.bored || 0) && excursion(E)) return;
+    const b = pickGate(E, skip);
     if (!b) { if (reachAt(E.hx, E.hy) || !emerge(E)) { E.mode = 'rest'; E.tm = 0; } return; }
     b.c.G = b.G;
     // which way through: arrive on the side nearer the head, leave toward attention
@@ -2515,25 +2631,97 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     costGrid();
     for (const dir of [1, -1]) {
       const rt = routeTo(E, b.c, dir); if (!rt) continue;
-      const ux = b.c.ux * dir, uy = b.c.uy * dir, toward = (ux * (att.x - b.G.mid[0]) + uy * (att.y - b.G.mid[1]));
+      const [fx, fy] = focus(E), ux = b.c.ux * dir, uy = b.c.uy * dir, toward = (ux * (fx - b.G.mid[0]) + uy * (fy - b.G.mid[1]));
       const sc = rt.cost - 0.3 * toward;
       if (sc < bsc) { bsc = sc; bd = dir; br = rt; }
     }
     if (E.gate && E.gate !== b.G) E.gate.tUsed = SB.t;
-    E.gate = b.G; E.st = 0; E.nSt = rnd() < 0.55 ? 2 : 3; E.u = b.u;
+    E.gate = b.G; E.st = 0; E.nSt = CFG.flair ? 1 + Math.floor(rnd() * 3.6) : rnd() < 0.55 ? 2 : 3; E.u = b.u;
+    if (CFG.flair) { E.lv = E.lv || {}; E.lv[b.G.li] = SB.t; }
     if (!goTo(E, b.c, bd, 'rim', br) && !emerge(E)) { E.mode = 'rest'; E.tm = 0; }
   }
   // speed for travel: accelerates to a slow cruise (about a quarter of a body length a second), arrives decelerating
   function cruise(E, h, rem) {
-    const vc = Math.max(26, Math.min(64, 18 + 0.3 * E.Lb)), Sd = Math.max(12, 0.75 * vc);
-    const vt = Math.max(1.2, vc * Math.pow(Math.min(1, rem / Sd), 0.5));
+    let vc = Math.max(26, Math.min(64, 18 + 0.3 * E.Lb)), Sd = Math.max(12, 0.75 * vc);
+    if (CFG.flair) vc *= 1.25 * (0.75 + 0.5 * (vn(SB.t * 0.45, 3.7) + 0.5));
+    const vt = Math.max(CFG.flair && E.next !== 'decide' ? 0.5 * vc : 1.2, vc * Math.pow(Math.min(1, rem / Sd), 0.5));
     E.v = vt > E.v ? Math.min(vt, E.v + h * vc / 0.7) : vt;
     return E.v;
   }
   const mj = u => { u = Math.max(0, Math.min(1, u)); return u * u * u * (10 + u * (-15 + 6 * u)); };
+  // ---- flight: the creature plays in the air round the pointer instead of threading the letters ----
+  // It flies over the page (never under a stroke), always on the move, steering with a limited turn rate so every path
+  // is a smooth curve. 'firefly' wanders round the pointer on a slow Lissajous and now and then throws a loop;
+  // 'ribbon' writes curlicues, a circling head on a drifting centre, its loops changing hand through an S; 'halo'
+  // circles the pointer on a tilted, breathing ring. With attention gone it keeps drifting, slower, where it was
+  function flyStep(E, h, t) {
+    eelSize(E);
+    const M = CFG.motion, U = nameU(), here = !!SB.act;
+    if (M === 'firefly') E.Lb *= 0.7; else if (M === 'halo') E.Lb *= 1.5;
+    E.tm += h; E.neck = 0; E.neckV = 0;
+    if (busy) { E.v = 0; return; }
+    if (E.fx === undefined) {
+      E.fx = E.hx; E.fy = E.hy; E.fh = E.hd; E.fv = 3 * U; E.sd = rnd();
+      E.p1 = rnd() * 6.283; E.p2 = rnd() * 6.283; E.loopT = 1.2 + 1.5 * rnd(); E.loopL = 0; E.loopD = 1;
+      E.cx = E.hx; E.cy = E.hy; E.cvx = Math.cos(E.hd) * 3 * U; E.cvy = Math.sin(E.hd) * 3 * U; E.th = E.hd - Math.PI / 2; E.rs = 0; E.rsT = 1; E.flipT = 3 + 2 * rnd();
+      E.ox = E.hx; E.oy = E.hy; E.ps = Math.atan2(E.hy - att.y, E.hx - att.x); E.od = rnd() < 0.5 ? 1 : -1;
+    }
+    if (here || E.ax === undefined) { E.ax = here ? att.x : E.hx; E.ay = here ? att.y : E.hy; }
+    E.mode = here ? 'fly' : 'drift';
+    const calm = here ? 1 : 0.55, m = 2 * U;
+    const keep = (x, y) => [Math.min(W - m, Math.max(m, x)), Math.min(H - m, Math.max(m, y))];
+    // steer a heading toward a point with a limited turn rate (radius rmin at speed v)
+    const steer = (x, y, hd, v, tx, ty, rmin, k) => { const e = wrapA(Math.atan2(ty - y, tx - x) - hd), wm = v / rmin; return Math.max(-wm, Math.min(wm, k * e)); };
+    let x, y;
+    if (M === 'ribbon') {
+      // the centre drifts round the pointer; the head circles it, faster than it drifts, so its trail is a row of loops
+      E.p1 += h * 0.5 * calm; E.p2 += h * 0.73 * calm;
+      const R = 5.5 * U, [tx, ty] = keep(E.ax + R * Math.cos(E.p1), E.ay + 0.7 * R * Math.sin(E.p2));
+      const w = 1.6; E.cvx += (w * w * (tx - E.cx) - 2 * w * E.cvx) * h; E.cvy += (w * w * (ty - E.cy) - 2 * w * E.cvy) * h;
+      const cv = Math.hypot(E.cvx, E.cvy), cm = 4 * U * calm; if (cv > cm) { E.cvx *= cm / cv; E.cvy *= cm / cv; }
+      E.cx += E.cvx * h; E.cy += E.cvy * h;
+      // now and then the loops change hand: the circle shrinks through nothing and opens the other way (an S)
+      E.flipT -= h; if (E.flipT <= 0) { E.rsT = -E.rsT; E.flipT = 2.5 + 3 * rnd(); }
+      E.rs += (E.rsT - E.rs) * (1 - Math.exp(-h * 2.2));
+      const rr = 2.4 * U * Math.abs(E.rs) * (0.9 + 0.1 * Math.sin(t * 1.3 + 6 * E.sd)), om = 2 * Math.PI * 0.55 * calm * (E.rs >= 0 ? 1 : -1);
+      E.th += om * h;
+      x = E.cx + rr * Math.cos(E.th); y = E.cy + rr * Math.sin(E.th);
+    } else if (M === 'halo') {
+      // a ring round the pointer, seen a little from the side (tilted, the tilt turning slowly); it breathes, and every
+      // few seconds the ring swings its tilt over
+      const w = 2.2; E.ox += (E.ax - E.ox) * (1 - Math.exp(-h * w)); E.oy += (E.ay - E.oy) * (1 - Math.exp(-h * w));
+      const Ro = 6.2 * U * (1 + 0.12 * Math.sin(t * 0.9 + 6 * E.sd)), v = 9 * U * calm;
+      E.ps += E.od * h * v / Ro;
+      const tilt = 0.55 + 0.3 * Math.sin(t * 0.37 + 2 * E.sd), rot = 0.5 * Math.sin(t * 0.21 + 4 * E.sd);
+      const wob = 1 + 0.1 * Math.sin(2 * E.ps + t * 0.8) + 0.06 * Math.sin(3 * E.ps - t * 1.1);
+      const ex = Ro * wob * Math.cos(E.ps), ey = Ro * wob * tilt * Math.sin(E.ps);
+      [x, y] = keep(E.ox + ex * Math.cos(rot) - ey * Math.sin(rot), E.oy + ex * Math.sin(rot) + ey * Math.cos(rot));
+    } else {
+      // firefly: a wandering point round the pointer, and every few seconds a loop-the-loop
+      E.p1 += h * 0.8 * calm; E.p2 += h * 1.17 * calm;
+      const R = 6.5 * U * (here ? 1 : 0.6), [tx, ty] = keep(E.ax + R * Math.cos(E.p1) + 1.5 * U * vn(t * 0.4, 9 * E.sd), E.ay + 0.65 * R * Math.sin(E.p2));
+      let vT = U * (here ? 7.5 : 4) * (0.7 + 0.8 * (vn(t * 0.35 + 3, 7 * E.sd) + 0.5));
+      let om;
+      if (E.loopL > 0) { vT *= 1.25; om = E.loopD * E.fv / (2.1 * U); E.loopL -= Math.abs(om) * h; }
+      else {
+        om = steer(E.fx, E.fy, E.fh, E.fv, tx, ty, 2.6 * U, 3.2);
+        E.loopT -= h;
+        if (E.loopT <= 0 && here) { E.loopL = 2 * Math.PI; E.loopD = om >= 0 ? 1 : -1; E.loopT = 2.2 + 3 * rnd(); }
+      }
+      E.fv += (vT - E.fv) * (1 - Math.exp(-h * 1.8));
+      E.fh += om * h; E.fx += Math.cos(E.fh) * E.fv * h; E.fy += Math.sin(E.fh) * E.fv * h;
+      x = E.fx; y = E.fy;
+    }
+    E.sh = trkAdd(E, [[x, y]], [1]);
+    const [hx, hy, , hd] = trkAt(E, E.sh);
+    E.hx = hx; E.hy = hy; E.hd = hd;
+    E.vm = h > 0 ? (E.sh - (E.shP === undefined ? E.sh : E.shP)) / h : 0; E.shP = E.sh; E.v = E.vm;
+    trkTrim(E);
+  }
   function needleStep(E, h, t) {
     eelSize(E);
     E.tm += h;
+    E.bored = Math.hypot(att.vx, att.vy) > 60 ? 0 : (E.bored || 0) + h / CFG.speed;
     if (busy || !NZ.g) { E.v = 0; return; }
     const here = !!SB.act;
     E.chk -= h;
@@ -2543,12 +2731,12 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
         const rem = E.s1 - E.sh;
         E.sh = Math.min(E.s1, E.sh + cruise(E, h, rem) * h);
         if (E.s1 - E.sh < 0.3) {
-          E.sh = E.s1; E.v = 0; E.tm = 0;
+          E.sh = E.s1; if (!CFG.flair) E.v = 0; E.tm = 0;
           if (E.next === 'decide') { E.mode = 'still'; E.chk = 0; }
-          else { E.mode = 'rim'; E.wait = 0.08 + 0.12 * rnd(); }   // never parks: barely a beat at the rim
+          else { E.mode = 'rim'; E.wait = CFG.flair ? 0 : 0.08 + 0.12 * rnd(); }   // never parks: barely a beat at the rim (flair: none)
           break;
         }
-        if (!here && E.tm > 0.6) { withdrawPlan(E); break; }
+        if (!here && E.tm > 0.6 && !CFG.flair) { withdrawPlan(E); break; }
         if (E.chk <= 0 && E.tm > 1.5 && E.gate && reachAt(E.hx, E.hy)) {   // (never re-plans from under a letter)   // a better gate has to beat this one clearly before it changes its mind
           E.chk = 0.5; const b = bestGate(E), [uc] = gateUtil(E.gate, E);
           if (b && b.G !== E.gate && b.u > 1.3 * uc) decide(E);
@@ -2556,10 +2744,10 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
         break;
       }
       case 'rim':
-        if (!here) { withdrawPlan(E); break; }
+        if (!here && !CFG.flair) { withdrawPlan(E); break; }
         if (!wallsOk(E.ch)) { decide(E, E.gate); break; }
         if (E.tm > E.wait) {
-          if (E.st === 0 && G_zFirst(E.ch, E.dir) < 0 && rnd() < 0.15 && !E.probed) { E.probed = true; probePlan(E); }
+          if (!CFG.flair && E.st === 0 && G_zFirst(E.ch, E.dir) < 0 && rnd() < 0.15 && !E.probed) { E.probed = true; probePlan(E); }
           else { E.probed = false; passPlan(E, E.st + 1 >= E.nSt || !altChord(E.ch)); }
         }
         break;
@@ -2571,24 +2759,29 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
         else if (E.tm < T3) E.sh = E.s1 - S * mj((E.tm - T2) / (T3 - T2));
         else E.sh = E.s0;
         if (E.tm >= T4) {
-          if (!here) { withdrawPlan(E); break; }
+          if (!here && !CFG.flair) { withdrawPlan(E); break; }
           if (rnd() < 0.6 && wallsOk(E.ch)) { E.mode = 'rim'; E.tm = 0; E.wait = 0.1; }
           else { E.gate.tUsed = SB.t; decide(E, E.gate); }
         }
         break;
       }
       case 'pass': {
-        E.sh = E.s0 + (E.s1 - E.s0) * mj(E.tm / E.T);
-        if (E.tm >= E.T) {
+        let done;
+        if (CFG.flair) {
+          // (flair: it carries its speed into the pass and out of it again: no slow creep in, no stop at the far side)
+          const vT = 1.3 * (E.s1 - E.s0) / E.T; E.v += (vT - E.v) * (1 - Math.exp(-h * 3));
+          E.sh = Math.min(E.s1, E.sh + E.v * h); done = E.s1 - E.sh < 0.3;
+        } else { E.sh = E.s0 + (E.s1 - E.s0) * mj(E.tm / E.T); done = E.tm >= E.T; }
+        if (done) {
           E.sh = E.s1; E.st++; E.tm = 0;
-          if (!here) { E.mode = 'hold'; E.wait = 0.5; break; }
-          E.mode = E.final ? 'rest' : 'hold'; E.wait = 0.12 + 0.1 * rnd();
+          if (!here && !CFG.flair) { E.mode = 'hold'; E.wait = 0.5; break; }
+          E.mode = E.final ? 'rest' : 'hold'; E.wait = CFG.flair ? 0.02 : 0.12 + 0.1 * rnd();
         }
         break;
       }
       case 'hold':   // the head is out; a beat before it turns for the next stitch
         if (E.tm < E.wait) break;
-        if (!here) { withdrawPlan(E); break; }
+        if (!here && !CFG.flair) { withdrawPlan(E); break; }
         {
           const b = bestGate(E), [uc, cc] = gateUtil(E.gate, E);
           if (!cc || (b && b.G !== E.gate && b.u > 1.3 * uc)) { decide(E); break; }
@@ -2598,15 +2791,23 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
           if (!stitchTurn(E, c, -E.dir) && !goTo(E, c, -E.dir, 'rim')) { E.mode = 'rest'; E.tm = 0; }
         }
         break;
+      case 'idle': {
+        // an idle loop, slowly; then another
+        if (here && E.tm > 0.3) { decide(E); break; }
+        const vt = 22 + 8 * Math.sin(E.tm * 1.3); E.v += (vt - E.v) * (1 - Math.exp(-h * 3));
+        E.sh = Math.min(E.s1, E.sh + E.v * h);
+        if (E.s1 - E.sh < 0.3) { E.sh = E.s1; E.mode = 'still'; E.tm = 0; }
+        break;
+      }
       case 'rest': case 'still':
-        if (!here) { if (E.mode === 'rest') withdrawPlan(E); break; }
+        if (!here && !CFG.flair) { if (E.mode === 'rest') withdrawPlan(E); break; }
         if (E.chk <= 0) {
           E.chk = 0.15;
           if (E.mode === 'still' || !E.gate) { if (E.tm > 0.15) decide(E); break; }
           const [uc, cc] = gateUtil(E.gate, E), b = bestGate(E, E.gate);
           if (!cc || (E.tm > 0.3 && b && b.u > 1.3 * uc && b.u > 0.08)) decide(E, cc ? null : E.gate);
           // a long, still wait; then, if attention is still here, it goes and sews somewhere close by
-          else if (E.tm > (E.restFor || (E.restFor = 0.3 + 0.3 * rnd()))) { E.restFor = 0; E.gate.tUsed = SB.t; decide(E, E.gate); }   // never stationary: on to the next gate
+          else if (E.tm > (E.restFor || (E.restFor = CFG.flair ? 0.05 : 0.3 + 0.3 * rnd()))) { E.restFor = 0; E.gate.tUsed = SB.t; decide(E, E.gate); }   // never stationary: on to the next gate
         }
         break;
       case 'wd': {
@@ -2626,7 +2827,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     let nt = 0;
     const still = E.mode === 'rest' || E.mode === 'rim' || E.mode === 'still' || E.mode === 'hold';
     if (E.mode === 'probe' && E.tm < 2.8) nt = 0.12 * Math.sin(E.tm * 2.4) * (1 - ss01(1.2, 2.8, E.tm));
-    else if (still && att.on && E.tm > 0.25) {
+    else if (still && att.on && E.tm > 0.25 && !CFG.flair) {   // (flair: it never stops to stare)
       // it looks where the pointer stopped, not where it is going: the target only moves once it has been still a moment
       const sp = Math.hypot(att.vx, att.vy); E.stillT = sp < 40 ? (E.stillT || 0) + h : 0;
       if (E.stillT > 0.35 || E.lx === undefined) { E.lx = att.x; E.ly = att.y; }
@@ -2715,12 +2916,13 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
       const p = nd[i], a = nd[Math.max(0, i - 1)], b = nd[Math.min(N - 1, i + 1)], Ao = Aopen * funOf(sN[i] / Lb);
       let tx = b[0] - a[0], ty = b[1] - a[1]; const tl = Math.hypot(tx, ty) || 1; tx /= tl; ty /= tl;
       // under the ink as it is now, or changing depth: squeezed through
-      if (inkAt(p[0], p[1], -0.2 * Kw)) { tg[i] = Aw; continue; }
+      const fly = CFG.motion !== 'needle';
+      if (!fly && inkAt(p[0], p[1], -0.2 * Kw)) { tg[i] = Aw; continue; }
       // changing depth beside ink (a knot crossing): squeezed too. Beside ink that has dissolved there is nothing to cross
-      if (Math.abs(p[5]) < 0.9) { let near = false; const rr = 1.2 * (Ao + Ko); for (let k = 0; k < 8 && !near; k++) near = inkAt(p[0] + rr * Math.cos(k * 0.785), p[1] + rr * Math.sin(k * 0.785), 0); if (near) { tg[i] = Aw; continue; } }
+      if (!fly && Math.abs(p[5]) < 0.9) { let near = false; const rr = 1.2 * (Ao + Ko); for (let k = 0; k < 8 && !near; k++) near = inkAt(p[0] + rr * Math.cos(k * 0.785), p[1] + rr * Math.sin(k * 0.785), 0); if (near) { tg[i] = Aw; continue; } }
       // on paper: as open as the nearest ink across the axis allows
       let hd = 1e9;
-      for (let k = 1; k <= 4 && hd > 1e8; k++) { const d = k / 4 * (Ao + Ko); for (const sg of [-1, 1]) if (inkAt(p[0] - ty * sg * d, p[1] + tx * sg * d, 0)) hd = Math.min(hd, d); }
+      for (let k = 1; k <= 4 && hd > 1e8 && !fly; k++) { const d = k / 4 * (Ao + Ko); for (const sg of [-1, 1]) if (inkAt(p[0] - ty * sg * d, p[1] + tx * sg * d, 0)) hd = Math.min(hd, d); }
       tg[i] = hd > 1e8 ? Ao : Math.max(Aw, Math.min(Ao, hd - Ko));
       // in a tight curl the coil closes to fit the bend, so the tail never fills the curl as a cloud of beads
       const ux = p[0] - a[0], uy = p[1] - a[1], vx = b[0] - p[0], vy = b[1] - p[1], la = Math.hypot(ux, uy), lb = Math.hypot(vx, vy);
@@ -3084,11 +3286,14 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
         const rr = A * m.rho * (0.92 + 0.08 * Math.sin(t * 1.3 * m.fq + 5 * m.sd));
         const l = rr * Math.cos(th), h = rr * Math.sin(th);
         const tx_ = ax[0] - ax[3] * l, ty_ = ax[1] + ax[2] * l;
-        const ox = m.x, oy = m.y, k = 1 - Math.exp(-dt / 0.06);
+        // (in flight the tail follows through: droplets further back answer their place more lazily, so on a turn the tail
+        // swings out and catches up after; and each droplet twinkles a little, its size breathing at its own rate)
+        const fl = CFG.motion !== 'needle' || !!CFG.flair, lagM = fl ? 0.05 + 0.32 * Math.pow(Math.min(1, Math.max(0, m.u)), 1.5) : 0.06;
+        const ox = m.x, oy = m.y, k = 1 - Math.exp(-dt / lagM);
         m.x += (tx_ - m.x) * k; m.y += (ty_ - m.y) * k;
         if (dt > 0) { m.vx += ((m.x - ox) / dt - m.vx) * 0.5; m.vy += ((m.y - oy) / dt - m.vy) * 0.5; }
         m.tx = ax[2]; m.ty = ax[3];
-        const r = m.r0 * fade; m.r = r;
+        const r = m.r0 * fade * (fl ? 1 + 0.15 * Math.sin(t * (2 + 3 * m.sd) + 40 * m.sd) : 1); m.r = r;
         if (r < 0.2) continue;
         const zz = ax[6] + 0.8 * (rr > 0.5 ? h / rr : 0) * (1 - 0.8 * Math.abs(ax[6]));
         let sx, sy, rd; [sx, sy, rd] = blur(m.vx / 60, m.vy / 60, r, 6);
@@ -3235,7 +3440,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     }
     // motion, at 120 Hz
     const n = Math.max(1, Math.ceil(dt / (1 / 120))), h = dt / n;
-    for (let s = 0; s < (dt > 1e-5 ? n : 0); s++) if (SB.eel) needleStep(SB.eel, h * CFG.speed, SB.t - dt + (s + 1) * h);
+    for (let s = 0; s < (dt > 1e-5 ? n : 0); s++) if (SB.eel) { if (CFG.motion === 'needle') needleStep(SB.eel, h * CFG.speed, SB.t - dt + (s + 1) * h); else flyStep(SB.eel, h, SB.t - dt + (s + 1) * h); }
     if (SB.eel) { eelNodes(SB.eel, SB.t); tangleStep(SB.eel, dt); }
     partStep(dt);
     // uniforms
@@ -3478,6 +3683,9 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     // deterministic creature testing on slow (software) renderers: __hold() stops the frame loop stepping the simulation;
     // __trace(secs, fps, [[t, x, y] | [t, -1]]) steps it with a scripted pointer; __draw() renders the current state
     window.__hold = (v = true) => { simHold = v; };
+    window.__fl = () => FL;
+    window.__nan = () => { const bm = SW.m.filter(q => !isFinite(q.x) || !isFinite(q.y)), bp = PT.list.filter(q => !isFinite(q.x) || !isFinite(q.y)); return { m: bm.length, p: bp.length, M: SW.m.length, ex: bm.slice(0, 1).map(q => JSON.stringify(q)), exp: bp.slice(0, 1).map(q => JSON.stringify(Object.fromEntries(Object.entries(q).filter(([k, v]) => typeof v !== 'object')))) }; };
+    window.__lt = (r) => { const E = SB.eel; if (!E) return null; const G = NZ.g, pts = [[E.hx, E.hy], [E.hx + Math.cos(E.hd) * 2, E.hy + Math.sin(E.hd) * 2]]; return { head: [E.hx | 0, E.hy | 0], grid: [G.x0 | 0, G.y0 | 0, G.gw, G.gh, G.ST], W, H, sides: [1, -1].map(sd => { const L_ = loopAt(pts, 0, r, sd); let n = 0, ob = 0; for (const [x, y] of L_) { if (x < 8 || y < 8 || x > W - 8 || y > H - 8) ob++; else if (-gD(x, y) < NZ.rb + 2) n++; } return [L_.length, n, ob, +gD(L_[5][0], L_[5][1]).toFixed(1)]; }) }; };
     window.__hide = v => { SB.hide = v; };
     window.__draw = () => new Promise(r => { wantFrame = true; requestAnimationFrame(() => requestAnimationFrame(r)); });
     window.__sw = () => ({ io: [+(SW.inA||0).toFixed(1), +(SW.outA||0).toFixed(1), +(SW.debt||0).toFixed(1), +(SW.acc||0).toFixed(2)], n: SW.m.length, nO: SW.nO, nU: SW.nU, ns: SW.ns, rB: +(SW.rB || 0).toFixed(2), vol: +SW.m.reduce((a, q) => a + q.vol, 0).toFixed(1), mL: SB.eel ? +(SB.eel.mL / memA()).toFixed(1) : 0, box: [...SW.box].map(v => Math.round(v)) });
