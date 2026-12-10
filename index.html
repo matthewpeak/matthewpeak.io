@@ -766,7 +766,8 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     let0[r2] = sx; let0[r2 + 1] = sy; let0[r2 + 2] = t0; let0[r2 + 3] = t1;
     let0[r3] = mode; let0[r3 + 1] = lo; let0[r3 + 2] = hi; let0[r3 + 3] = amp;
     const a = lo - 2, b = hi + 2;
-    return (x, y) => t0 + (t1 - t0) * (eTrJ(x, y, sx, sy, amp, fl) - a) / (b - a);
+    // (the same easing as the shader: leaving, R ~ u^1.5; arriving, R ~ 1 - (1 - u)^1.6; here inverted, to the time it passes)
+    return (x, y) => { const q = Math.min(1, Math.max(0, (eTrJ(x, y, sx, sy, amp, fl) - a) / (b - a))); return t0 + (t1 - t0) * (mode > 0 ? 1 - Math.pow(1 - q, 1 / 1.6) : Math.pow(q, 1 / 1.5)); };
   }
   // droplets for a letter: points spread over its ink, about one per sp x sp of it
   function inkSamples(g, sp) {
@@ -785,7 +786,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
   function trPlan(from, to, origin) {
     trS = 7 + from * 31 + to * 17;
     const kind = TR.kind = CFG.tr, U = L.fs * 0.06, Ub = L.bfs;
-    TR.P = []; TR.big = null; TR.pen = null;
+    TR.P = []; TR.big = null; TR.pen = null; TR.simT = undefined;
     for (let i = 512 * 4; i < 1024 * 4; i++) let0[i] = 0;
     for (const g of L.glyphs) setLetter(g, -1e9, 1e9);
     const rOf = st => st === 1 ? Math.max(1.4, 0.13 * U) : Math.min(1.5, Math.max(0.9, 0.075 * Ub));
@@ -808,7 +809,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
         const [sx, sy] = nearestInk(g, O[0], O[1]), t0 = 0.02 + Ls * Math.hypot(g.cx - O[0], g.cy - O[1]) / md;
         const tf = setFront(g, -1, sx, sy, t0, t0 + Dl, ampOf(from));
         setLetter(g, t0 + Dl + 0.02, 1e9);   // (gone for good once its front has passed)
-        for (const q of inkSamples(g, spOf(from))) { q.t = tf(q.x, q.y); q.r = rOf(from); S.push(q); }
+        for (const q of inkSamples(g, spOf(from))) { q.t = tf(q.x, q.y); q.r = rOf(from); const kl = Math.hypot(q.x - sx, q.y - sy) || 1; q.kx = (q.x - sx) / kl; q.ky = (q.y - sy) / kl; S.push(q); }
       }
       S.sort((a, b) => a.t - b.t);
     }
@@ -860,7 +861,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     fset();
     // (the tornado carries only as many droplets as the text it writes takes: the rest of a leaving letter's ink goes with them)
     const M = kind === 'write' && from ? T.length : Math.max(S.length, T.length);
-    const Fmin = kind === 'direct' ? 0.55 : kind === 'drift' ? 0.85 : kind === 'splash' ? 0.6 : 0.6;
+    const Fmin = kind === 'direct' ? 0.72 : kind === 'drift' ? 0.85 : kind === 'splash' ? 0.6 : 0.6;
     if (from && kind !== 'write') {
       // the arriving fronts wait until every droplet has had time to fly
       let sh = 0; for (let k = 0; k < M; k++) { const s = S[Math.floor(k * S.length / M)], q = T[Math.floor(k * T.length / M)]; sh = Math.max(sh, s.t + Fmin - q.t); }
@@ -877,11 +878,20 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
       const Rb = Math.min(L.fs * 0.55, 110), tI = 0.55;
       TR.big = { x: cx, y: cy, R: Rb, tI, tb: [] };
     }
+    // pairs: in order of leaving with targets in order of landing, and within each slice of time left to left, so the
+    // streams run side by side instead of crossing
+    const pS = [], pT = [];
+    for (let k = 0; k < M; k++) { pS.push(S.length ? Math.floor(k * S.length / M) : -1); pT.push(T[Math.floor(k * T.length / M)]); }
+    if (from && kind === 'direct') for (let i0 = 0; i0 < M; i0 += 150) {
+      const i1 = Math.min(M, i0 + 150), a = pS.slice(i0, i1).sort((p, q) => S[p].x - S[q].x), b = pT.slice(i0, i1).sort((p, q) => p.x - q.x);
+      for (let i = i0; i < i1; i++) { pS[i] = a[i - i0]; pT[i] = b[i - i0]; }
+    }
+    const used = new Map();
     for (let k = 0; k < M; k++) {
-      const q = T[Math.floor(k * T.length / M)], P = { x1: q.x, y1: q.y, ta: q.t, r1: q.r, sd: trR(), z: 0 };
+      const q = pT[k], P = { x1: q.x, y1: q.y, ta: q.t, r1: q.r, sd: trR(), z: 0 };
       if (from) {
-        const s = S[Math.floor(k * S.length / M)], rep = Math.floor(k * S.length / M) === Math.floor((k - 1) * S.length / M) && k > 0;
-        P.x0 = s.x; P.y0 = s.y; P.tb = s.t + (rep ? 0.03 + 0.05 * trR() : 0); P.r0 = s.r; P.g0 = s.g;
+        const si = pS[k], s = S[si], nUse = used.get(si) || 0, rep = nUse > 0; used.set(si, nUse + 1);
+        P.x0 = s.x; P.y0 = s.y; P.tb = s.t + (rep ? 0.03 + 0.05 * trR() : 0); P.r0 = s.r; P.g0 = s.g; P.kx = s.kx; P.ky = s.ky; P.K = (0.6 + 0.8 * trR()) * U * 1.6;
       }
       if (kind === 'direct') {
         if (!from) {
@@ -892,7 +902,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
           const ga = trR() * 6.283, gr = bc.s * Math.sqrt(-2 * Math.log(Math.max(1e-6, trR()))), tl = Math.hypot(bc.tx, bc.ty) || 1, ux = bc.tx / tl, uy = bc.ty / tl;
           const along = Math.cos(ga) * gr * 2.4, across = Math.sin(ga) * gr * 0.45;
           [P.x0, P.y0] = keepIn(bc.x + ux * along - uy * across, bc.y + uy * along + ux * across);
-          P.tb = bc.t + 0.14 * trR(); P.tf = P.tb + 0.2 + 0.2 * trR(); P.r0 = 0; P.appear = 1; P.ta = Math.max(P.ta, P.tf + 0.45);
+          P.tb = bc.t + 0.14 * trR(); P.tf = P.tb + 0.2 + 0.2 * trR(); P.r0 = 0; P.appear = 1; P.ta = Math.max(P.ta, P.tf + 0.6);
         }
         const dx = P.x1 - P.x0, dy = P.y1 - P.y0, Ld = Math.hypot(dx, dy);
         const side = P.g0 ? (P.g0.li % 2 ? 1 : -1) : (trR() < 0.5 ? 1 : -1);
@@ -952,6 +962,14 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     return [pn[0] + P.rho * Rv * Math.cos(a), pn[1] + (u - 0.5) * pen.H * 0.9 + 0.06 * pen.H * Math.sin(a * 0.5 + 9 * P.sd), P.rho * Rv * Math.sin(a)];
   }
   const ez = u => u * u * (3 - 2 * u);
+  // motion blur: a droplet is drawn stretched over the whole of its last frame's travel (a droplet that jumps several of its
+  // own widths between frames reads as flicker, not motion), thinned so its ink stays the same
+  function blur(sx, sy, r, cap) {
+    sx *= 0.6; sy *= 0.6;   // (a 0.6-frame shutter: smooth, without every droplet turning into a needle)
+    let sl = Math.hypot(sx, sy); const mx = r * cap;
+    if (sl > mx) { sx *= mx / sl; sy *= mx / sl; sl = mx; }
+    return [sx, sy, sl > 0.5 ? r / Math.sqrt(1 + sl / (3 * r)) : r];
+  }
   // a droplet at time t: [x, y, radius, depth, height off the paper], or null when it is not in the air
   function trPos(P, t) {
     if (t < P.tb || t > P.ta + 0.09) return null;
@@ -959,18 +977,13 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     let x, y, z = 0, hgt = 0, r;
     const land = 1 - ez(Math.min(1, Math.max(0, (t - P.ta) / 0.09)));
     if (kind === 'direct') {
-      const t0 = P.tf || P.tb, wob = (a, b) => [Math.sin(P.f1 * t + P.p1) * a, Math.cos(P.f2 * t + P.p2) * b];
-      if (t < t0) {
-        // condensing: grows out of nothing where it is, drifting a little
-        const g = ez((t - P.tb) / (t0 - P.tb)), [wx, wy] = wob(P.W * 0.4, P.W * 0.3);
-        x = P.x0 + wx * g; y = P.y0 + wy * g; r = P.r1 * P.j * g; hgt = 4;
-      } else {
-        const u = Math.min(1, (t - t0) / (P.ta - t0)), s = ez(u), dx = P.x1 - P.x0, dy = P.y1 - P.y0, Ld = Math.hypot(dx, dy) || 1, b = Math.sin(Math.PI * u);
-        const g0 = P.tf ? 1 : 0, [wx, wy] = wob(P.W, P.W * 0.8), wb = P.tf ? Math.max(b, 0.4 * (1 - u)) : b;
-        const off = P.arc * b + P.s2 * Math.sin(2 * Math.PI * u);
-        x = P.x0 + dx * s - dy / Ld * off + wx * wb * (g0 ? 0.4 : 1); y = P.y0 + dy * s + dx / Ld * off + wy * wb * (g0 ? 0.3 : 1);
-        r = (P.appear ? P.r1 : P.r0 + (P.r1 - P.r0) * s) * P.j; hgt = 10 * b;
-      }
+      // (simulated: trSim moves every droplet; here only where it is shown, eased onto its spot at the very end)
+      if (!P.on) return null;
+      const t0 = P.tf || P.tb, u = Math.min(1, Math.max(0, (t - t0) / (P.ta - t0))), b = ss01(TRV.loose ? 0.93 : 0.86, 1, u);
+      x = P.px + (P.x1 - P.px) * b; y = P.py + (P.y1 - P.py) * b;
+      if (t < t0) r = P.r1 * P.j * ez((t - P.tb) / Math.max(1e-3, t0 - P.tb));
+      else r = (P.appear ? P.r1 : P.r0 + (P.r1 - P.r0) * ez(u)) * P.j;
+      hgt = 10 * Math.sin(Math.PI * u);
       // it lands with a small splat: spreads a little as it meets the ink, then is part of it
       r *= 1 + 0.35 * Math.exp(-(((t - P.ta) / 0.03) ** 2));
     } else if (kind === 'drift') {
@@ -993,8 +1006,66 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     }
     return [x, y, r * land, z, hgt];
   }
+  // the droplets of a transition are simulated, not tweened: each has a velocity, is carried by one shared swirling flow
+  // (the curl of a slow noise, so neighbours move together and nothing bunches up), and steers ever harder toward the
+  // velocity that would bring it to its spot on time (Reynolds' arrival, against the clock). Leaving, it already moves
+  // (a kick the way its front was eating); arriving, it slows into its spot
+  // variants: loose = a springier landing (each droplet carries on a little past its spot and settles back); swirl = the
+  // shared flow carries the whole cloud, in wide eddies, instead of only jostling it
+  const TRV = { loose: 1, swirl: 1 };
+  function trFlow(x, y, t) {
+    const U = nameU(), k1 = 1 / ((TRV.swirl ? 18 : 13) * U), k2 = 1 / ((TRV.swirl ? 7 : 5.5) * U), A = (TRV.swirl ? 9 : 5.5) * U;
+    // stream function psi = sin(a)cos(b) + 0.5 sin(c)cos(d); velocity = (dpsi/dy, -dpsi/dx)
+    const a = x * k1 + 0.7 * t, b = y * k1 * 1.3 - 0.5 * t, c = x * k2 - y * k2 * 0.6 + 1.3 * t + 2.1, d = y * k2 + x * k2 * 0.4 - 0.9 * t;
+    const dpx = Math.cos(a) * Math.cos(b) * k1 + 0.5 * (Math.cos(c) * k2 * Math.cos(d) - Math.sin(c) * Math.sin(d) * 0.4 * k2);
+    const dpy = -Math.sin(a) * Math.sin(b) * 1.3 * k1 + 0.5 * (Math.cos(c) * (-0.6 * k2) * Math.cos(d) - Math.sin(c) * Math.sin(d) * k2);
+    return [dpy * A / k1, -dpx * A / k1];
+  }
+  function trSim(t) {
+    if (TR.kind !== 'direct') return;
+    if (TR.simT === undefined || t < TR.simT - 1e-6) { TR.simT = 0; for (const P of TR.P) P.on = 0; }
+    const n = Math.min(400, Math.ceil((t - TR.simT) * 120)); if (n <= 0) return;
+    const h = (t - TR.simT) / n, W = 11, Z = TRV.loose ? 0.55 : 0.8, lead = TRV.loose ? 0.25 : 0.1, e0 = TRV.loose ? 0.3 : 0.25;
+    // the guide each droplet chases: along its arc from where it left to where it lands, slow-fast-slow, finishing a beat
+    // before the droplet does (the droplet lags it by about 2Z/W s, so it arrives carrying a little speed and settles in)
+    const guide = (P, tt) => {
+      const t0 = P.tf || P.tb, Tg = Math.max(0.25, P.ta - lead - t0), u = Math.min(1, Math.max(0, (tt - t0) / Tg));
+      const S = e0 * u + (1 - e0) * u * u * (3 - 2 * u), dx = P.x1 - P.x0, dy = P.y1 - P.y0, Ld = Math.hypot(dx, dy) || 1, off = 0.6 * P.arc * Math.sin(Math.PI * S);
+      return [P.x0 + dx * S - dy / Ld * off, P.y0 + dy * S + dx / Ld * off];
+    };
+    for (let s = 1; s <= n; s++) {
+      const tt = TR.simT + h * s;
+      for (const P of TR.P) {
+        if (tt < P.tb || tt > P.ta + 0.1) continue;
+        const t0 = P.tf || P.tb;
+        if (!P.on) {
+          const [fx, fy] = trFlow(P.x0, P.y0, tt); P.on = 1; P.px = P.x0; P.py = P.y0;
+          const kq = P.kx !== undefined ? P.K * 4 : 0; P.ox = 0; P.oy = 0;
+          P.vx = 0.3 * fx + (kq ? P.kx * kq : 0); P.vy = 0.3 * fy + (kq ? P.ky * kq : 0);
+        }
+        const [fx, fy] = trFlow(P.px, P.py, tt);
+        let ax, ay;
+        if (tt < t0) { ax = (0.3 * fx - P.vx) * 3; ay = (0.3 * fy - P.vy) * 3; }
+        else {
+          // a damped spring to the guide (fed its velocity), the shared flow riding on top, strongest mid-flight
+          let [gx, gy] = guide(P, tt), [hx, hy] = guide(P, tt + 1e-3);
+          const uu = Math.min(1, (tt - t0) / (P.ta - t0)), env = Math.sin(Math.PI * uu);
+          let gvx = (hx - gx) * 1e3, gvy = (hy - gy) * 1e3;
+          if (TRV.swirl) {
+            // the guide itself is carried off by the flow (and slowly let go of), then brought back to its line before landing
+            P.ox += (fx * env - 1.2 * P.ox) * h; P.oy += (fy * env - 1.2 * P.oy) * h;
+            const back = 1 - ss01(0.5, 0.88, uu); gx += P.ox * back; gy += P.oy * back; gvx += fx * env * back; gvy += fy * env * back;
+          } else { gvx += fx * env; gvy += fy * env; }
+          ax = W * W * (gx - P.px) + 2 * Z * W * (gvx - P.vx); ay = W * W * (gy - P.py) + 2 * Z * W * (gvy - P.vy);
+        }
+        P.vx += ax * h; P.vy += ay * h; P.px += P.vx * h; P.py += P.vy * h;
+      }
+    }
+    TR.simT = t;
+  }
   // the transition's beads go into the over layer after whatever the creature put there
   function trBeads(t) {
+    trSim(t);
     const B = SW.bO, Sb = SW.bS, rb = NZ.rb || 7;
     let n = SW.baseO || 0, ns = SW.baseS || 0;
     const items = [];
@@ -1012,9 +1083,10 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     }
     for (const P of TR.P) {
       const p = trPos(P, t); if (!p || p[2] < 0.2) continue;
-      const q = trPos(P, t - 0.02); let sx = 0, sy = 0;
-      if (q) { sx = (p[0] - q[0]) * 1.3; sy = (p[1] - q[1]) * 1.3; const sl = Math.hypot(sx, sy), mx = p[2] * 2.2; if (sl > mx) { sx *= mx / sl; sy *= mx / sl; } }
-      items.push([p[0], p[1], p[2], p[3], p[4], 0, sx, sy]);
+      let sx = 0, sy = 0, r = p[2];
+      if (TR.kind === 'direct') { if (P.lt !== undefined && t > P.lt && t - P.lt < 0.1) { const k = (1 / 60) / (t - P.lt); [sx, sy, r] = blur((p[0] - P.lx) * k, (p[1] - P.ly) * k, p[2], 12); } P.lx = p[0]; P.ly = p[1]; P.lt = t; }
+      else { const q = trPos(P, t - 1 / 60); if (q) [sx, sy, r] = blur(p[0] - q[0], p[1] - q[1], p[2], 12); }
+      items.push([p[0], p[1], r, p[3], p[4], 0, sx, sy]);
     }
     items.sort((a, b) => a[3] - b[3]);
     const zR = TR.pen ? TR.pen.R : 1;
@@ -1033,6 +1105,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
   in vec2 a; void main(){ gl_Position = vec4(a, 0., 1.); }`;
   const fs = `#version 300 es
   precision highp float;
+  #define FIN 1
   out vec4 o;
   uniform sampler2D uSdf, uSoft, uId, uLet, uHole, uF0, uF1, uFP;
   uniform vec2 uOrigin, uSize;
@@ -1097,18 +1170,22 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     vec4 b = texelFetch(uLet, ivec2(li, 1), 0);
     // B = how much the letter is its own crisp self. Leaving (from a.x) it becomes only what its fill patches still hold;
     // arriving it is only what its droplets have filled, until the last one is absorbed (a.y), then it snaps to its outline
-    float B = max(1.0 - ss(a.x, a.x + 0.1, uTau), ss(a.y, a.y + 0.2, uTau));
+    float B = max(1.0 - ss(a.x, a.x + 0.1, uTau), ss(a.y, a.y + 0.28, uTau));
+    // (arriving, it settles instead of snapping: what the droplets left open wicks shut over that time, tight gaps first,
+    // and its own slow sway and swell ease in over a second after)
+    float Bc = max(1.0 - ss(a.x, a.x + 0.1, uTau), pow(ss(a.y, a.y + 0.28, uTau), 2.5));
+    float Ba = max(1.0 - ss(a.x, a.x + 0.1, uTau), ss(a.y, a.y + 1.2, uTau));
     bool big = b.y > 0.5;
     float fl = float(li);
     float h1 = hash1(fl), h2 = hash1(fl + 17.3);
     // each letter has its own slow bob, sway, swell and edge ripple
-    float A = (big ? 2.4 : 0.5) * B;
+    float A = (big ? 2.4 : 0.5) * Ba;
     vec2 bob = A * vec2(0.4 * sin(uT * (0.7 + 0.6*h1) + 6.283*h2 + 1.7), sin(uT * (0.8 + 0.5*h2) + 6.283*h1));
     bob.x += b.w * B;
     // touch (b.z: 0 rest, 1 touched): a small letter swells as a whole (scales about its centre); a name letter drains
     // into the creature instead (below). A just-filled letter gives one small wobble.
     float ts = uTau - a.y;
-    float pulse = ts > 0.0 && ts < 1.5 ? (big ? 0.03 : 0.05) * exp(-7.0 * ts) * sin(26.0 * ts) : 0.0;
+    float pulse = ts > 0.0 && ts < 1.5 && !big ? 0.05 * exp(-7.0 * ts) * sin(26.0 * ts) : 0.0;
     float S = 1.0 + (big ? 0.0 : 0.07 * b.z) + pulse;
     float tch = max(b.z, 0.0) * B;
     vec2 p = c - bob;
@@ -1130,7 +1207,8 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
         float u = (uTau - c2.z) / max(c2.w - c2.z, 1e-3);
         // (before it starts nothing of an arriving letter shows, not even its shade on the paper; after it ends nothing of a
         // leaving one is left)
-        float R = u < 0.0 ? -1e4 : u > 1.0 ? 1e4 : mix(c3.y - 2.0, c3.z + 2.0, u);
+        float ue = c3.x > 0.0 ? 1.0 - pow(1.0 - clamp(u, 0.0, 1.0), 1.6) : pow(clamp(u, 0.0, 1.0), 1.5);
+        float R = u < 0.0 ? -1e4 : u > 1.0 ? 1e4 : mix(c3.y - 2.0, c3.z + 2.0, ue);
         float dis = c3.x > 0.0 ? R - e : e - R;
         float k = big ? 0.2 * uNameW : 0.6;
         restC = sminC(restC, dis, k); restH = sminC(restH, dis, k);
@@ -1161,13 +1239,18 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     }
     float swell = (big ? 0.9 : 0.18) * sin(uT * (0.55 + 0.6*h2) + 6.283*h1);
     float wob = (vnoise(c * (big ? 0.035 : 0.14) + vec2(7.31, 3.17)*fl + uT * vec2(0.21, -0.16)) - 0.5) * (big ? 3.0 : 0.4);
-    float alive = (swell + wob) * B;
+    float alive = (swell + wob) * Ba;
+    // (FIN 2: as a name letter completes, one faint ring runs out across its surface: only the shine moves, not the shape)
+    if (FIN == 2 && big && ts > 0.0 && ts < 1.4) {
+      float dd = length(p - a.zw);
+      rip.x += 0.1 * uNameW * sin(dd * 0.05 - ts * 12.0) * exp(-3.5 * ts) * ss(0.0, 0.1, ts) * ss(-0.4, 0.0, ts * 12.0 - dd * 0.05);
+    }
     // holes and narrow gaps stay open: growth only reaches into open paper (shrinking is always allowed)
     float shut = texture(uHole, uv)[ch];
     float grow = max(alive, 0.0) * (1.0 - shut) + min(alive, 0.0);
     float liveC = restC + grow, liveH = restH + grow;
     // while filling or draining, the letter is its exact outline clipped to the liquid its patches hold
-    float lim = max(sD, -60.0) + 100.0 * B;
+    float lim = max(sD, -60.0) + 100.0 * Bc;
     float dC = min(liveC, lim), dH = min(liveH, lim);
     float dist = length(c - uMouse.xy);
     if (!big) rip.x = tch * 0.25 * sin(dist * 0.6 - uT * 7.0) * exp(-dist / 10.0);
@@ -2942,9 +3025,9 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
       let r = p.r0 * (keep && p.k === 1 ? 1 : q5(Math.min(1, Math.max(0, age / 0.14)))) * (1 - (p.k === 0 && (CFG.look === 'dust' || keep) ? 0 : ss01(p.k === 0 ? 0.8 : 0.86, 1, u))) * PT.fade;
       p.r = r;
       if (r < 0.2) continue;
-      let sx = p.vx * CFG.streak, sy = p.vy * CFG.streak; const sl = Math.hypot(sx, sy), mx = r * 1.6; if (sl > mx) { sx *= mx / sl; sy *= mx / sl; }
-      L1.push([1e3, p.x, p.y, r, sx, sy, 2 * r, 1, 1]);   // (a droplet in flight is never parted from the ink by a hairline: it lands in it)
-      B[0] = Math.min(B[0], p.x - r - 6); B[1] = Math.min(B[1], p.y - r - 6); B[2] = Math.max(B[2], p.x + r + 6); B[3] = Math.max(B[3], p.y + r + 6);
+      let sx, sy, rd; [sx, sy, rd] = blur(p.vx / 60, p.vy / 60, r, 10);
+      L1.push([1e3, p.x, p.y, rd, sx, sy, 2 * r, 1, 1]);   // (a droplet in flight is never parted from the ink by a hairline: it lands in it)
+      B[0] = Math.min(B[0], p.x - r - 6 - Math.max(0, sx)); B[1] = Math.min(B[1], p.y - r - 6 - Math.max(0, sy)); B[2] = Math.max(B[2], p.x + r + 6 - Math.min(0, sx)); B[3] = Math.max(B[3], p.y + r + 6 - Math.min(0, sy));
     }
     if (E) swMembers(E, dt, L0, L1);
     const put = (Ls, buf) => {
@@ -3008,9 +3091,9 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
         const r = m.r0 * fade; m.r = r;
         if (r < 0.2) continue;
         const zz = ax[6] + 0.8 * (rr > 0.5 ? h / rr : 0) * (1 - 0.8 * Math.abs(ax[6]));
-        let sx = m.vx * CFG.streak, sy = m.vy * CFG.streak; const sl = Math.hypot(sx, sy), mx = r * 1.6; if (sl > mx) { sx *= mx / sl; sy *= mx / sl; }
-        (zz >= 0 ? L1 : L0).push([h, m.x, m.y, r, sx, sy, A + h + r, Math.min(1, Math.max(0, 0.5 + 0.5 * h / Math.max(rr, 0.5 * r)))]);
-        B[0] = Math.min(B[0], m.x - r - 4); B[1] = Math.min(B[1], m.y - r - 4); B[2] = Math.max(B[2], m.x + r + 4 + 0.6 * (A + h + r)); B[3] = Math.max(B[3], m.y + r + 4 + 0.6 * (A + h + r));
+        let sx, sy, rd; [sx, sy, rd] = blur(m.vx / 60, m.vy / 60, r, 6);
+        (zz >= 0 ? L1 : L0).push([h, m.x, m.y, rd, sx, sy, A + h + r, Math.min(1, Math.max(0, 0.5 + 0.5 * h / Math.max(rr, 0.5 * r)))]);
+        B[0] = Math.min(B[0], m.x - 7 * r - 4); B[1] = Math.min(B[1], m.y - 7 * r - 4); B[2] = Math.max(B[2], m.x + 7 * r + 4 + 0.6 * (A + h + r)); B[3] = Math.max(B[3], m.y + 7 * r + 4 + 0.6 * (A + h + r));
       }
       return;
     }
@@ -3267,6 +3350,15 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     gl.disable(gl.SCISSOR_TEST); gl.disable(gl.BLEND); gl.bindVertexArray(null);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   }
+  // one invisible bead drawn through every pass before the intro starts, so the driver has the program ready and the intro's
+  // first frames do not stall on it
+  function prewarmBeads() {
+    const keep = [SW.nO, SW.nU, SW.nS, ...SW.box];
+    SW.bO.set([-40, -40, 1, 0, 0, 0, 1, 1], 0); SW.bU.set([-40, -40, 1, 0, 0, 0, 1, 0], 0); SW.bS.set([-40, -40, 1, 0, 0, 0, 0, 0.5], 0);
+    SW.nO = SW.nU = SW.nS = 1; SW.box.set([-50, -50, -30, -30]);
+    beadPass(0);
+    [SW.nO, SW.nU, SW.nS] = keep; SW.box.set(keep.slice(3)); SW.sc = null;
+  }
   function render(now, act) {
     const [bx, by, bw, bh] = L.box;
     const pb = SW.on && (SW.nO + SW.nU) > 0 && !noFX && !fxBroken;
@@ -3317,7 +3409,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
   function frame(now) {
     if (simHold && !wantFrame) { requestAnimationFrame(frame); return; }
     wantFrame = false;
-    if (now - lastDraw < 31 && calm()) { requestAnimationFrame(frame); return; }
+    // (every frame, also at rest: the letters' slow sway and the moving highlights stepped visibly at the old 30 fps rest rate)
     lastDraw = now;
     if (t0 === null) t0 = now;
     const dt = Math.min(0.05, (now - (last || now)) / 1000); last = now;
@@ -3330,7 +3422,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     if (TR.on && act && SW.on && !noFX && !fxBroken) trBeads(Math.max(0, tau));
     else if (TR.on && SW.on) { SW.nO = SW.baseO || 0; SW.nS = SW.baseS || 0; }
     render(reduced ? 0 : now, act);
-    if (busy && tau > endT) { busy = false; linkEls.forEach(el => el.classList.toggle('on', to === 2)); if (!warmed && dbgT === null) (window.requestIdleCallback || setTimeout)(warm, { timeout: 1500 }); }
+    if (busy && tau > endT) { busy = false; linkEls.forEach(el => el.classList.toggle('on', to === 2)); if (!warmed && dbgT === null) setTimeout(() => (window.requestIdleCallback || setTimeout)(warm, { timeout: 1500 }), 1300); }
     if (!reduced || busy || dbgT !== null) requestAnimationFrame(frame); else running = false;
   }
   // the first plan of each kind is several times slower (the engine has not compiled it yet), which showed as a stutter on
@@ -3350,7 +3442,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     DR.clear(); PT.list = []; SB.act = null; SB.eel = null; SW.m = []; SW.nO = SW.nU = SW.nS = 0;   // the letters were rebuilt: start clean
     canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
     build();
-    if (!noFX) allocBeads();
+    if (!noFX) { allocBeads(); prewarmBeads(); }
     needleBuild();
   }
   while (innerWidth < 50 || innerHeight < 50) await new Promise(r => requestAnimationFrame(r));
@@ -3391,6 +3483,8 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     window.__sw = () => ({ io: [+(SW.inA||0).toFixed(1), +(SW.outA||0).toFixed(1), +(SW.debt||0).toFixed(1), +(SW.acc||0).toFixed(2)], n: SW.m.length, nO: SW.nO, nU: SW.nU, ns: SW.ns, rB: +(SW.rB || 0).toFixed(2), vol: +SW.m.reduce((a, q) => a + q.vol, 0).toFixed(1), mL: SB.eel ? +(SB.eel.mL / memA()).toFixed(1) : 0, box: [...SW.box].map(v => Math.round(v)) });
     window.__m2 = () => { const E = SB.eel; return { mode: E ? E.mode : '-', Lb: E ? +E.Lb.toFixed(1) : 0, om: E ? +(E.om || 0).toFixed(1) : 0, np: PT.list.length, dr: [...DR.values()].map(d => d.g.ch + ':' + (areaAt(d, d.R) / d.A).toFixed(2) + (d.mode ? 'r' : 'd')).join(' ') }; };
     window.__DRm = () => DR;
+    window.__trDev = (t) => { trSim(t); const dv = [], ov = []; for (const P of TR.P) { if (!P.on || t > P.ta) continue; const dx = P.x1 - P.x0, dy = P.y1 - P.y0, L = Math.hypot(dx, dy) || 1, px = P.px - P.x0, py = P.py - P.y0, along = (px * dx + py * dy) / L; dv.push(Math.abs((px * dy - py * dx) / L)); ov.push(along - L); } const q = (A, f) => { A.sort((a, b) => a - b); return A.length ? +A[Math.floor(A.length * f)].toFixed(1) : 0; }; return { n: dv.length, offMed: q(dv, 0.5), off90: q(dv, 0.9), overMax: q(ov, 0.99) }; };
+    window.__trStat = (t, dt) => { const pos = () => TR.P.map(P => trPos(P, TR.simT)); trSim(t - dt); const B = pos(); trSim(t); const A = pos(); const d = [], st = []; for (let i = 0; i < A.length; i++) { const a = A[i], b = B[i]; if (!a || !b) continue; d.push(Math.hypot(a[0] - b[0], a[1] - b[1])); const bl = blur(a[0] - b[0], a[1] - b[1], a[2], 12); st.push(Math.hypot(bl[0], bl[1])); } d.sort((p, q) => p - q); st.sort((p, q) => p - q); const q = (A, f) => A.length ? +A[Math.floor(A.length * f)].toFixed(1) : 0; return { n: d.length, dMed: q(d, 0.5), d90: q(d, 0.9), dMax: q(d, 0.99), sMed: q(st, 0.5), s90: q(st, 0.9) }; };
     window.__tr = () => ({ endT: +endT.toFixed(2), n: TR.P.length, kind: TR.kind });
     window.__dr = () => [...DR.values()].map(d => ({ ch: d.g.ch, li: d.g.li, f: +(areaAt(d, d.R) / d.A).toFixed(3), fl: +(areaAt(d, d.RL) / d.A).toFixed(3), mode: d.mode, R: +(d.R - d.R0).toFixed(1) }));
     // fixed-step sequences: __run(secs, [[t, x, y] | [t, -1]]) steps the simulation at 60 Hz with a scripted pointer, and
