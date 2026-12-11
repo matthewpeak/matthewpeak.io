@@ -31,8 +31,18 @@
   body { -webkit-tap-highlight-color: transparent; }
   canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; cursor: default; touch-action: none; }
   .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-  .lk { position: fixed; display: none; color: transparent; text-decoration: none; cursor: pointer; }
-  .lk.on { display: block; }
+  .lk { position: fixed; display: block; color: transparent; text-decoration: none; cursor: pointer; border-radius: 4px; }
+  /* in the name view the links are not drawn: they stay in the page for screen readers and keyboards, out of sight */
+  .lk:not(.on) { width: 1px !important; height: 1px !important; overflow: hidden; clip-path: inset(50%); white-space: nowrap; pointer-events: none; }
+  /* ...until a keyboard reaches one: then it shows as a plain link at the foot of the page */
+  .lk:not(.on):focus-visible { width: auto !important; height: auto !important; left: 50% !important; top: auto !important; bottom: 28px;
+         transform: translateX(-50%); clip-path: none; overflow: visible; padding: 4px 8px; background: var(--bg); color: var(--ink);
+         font: 700 14px "Space Mono", ui-monospace, monospace; text-decoration: underline; text-underline-offset: 3px; }
+  /* the name/bio switch for keyboards and screen readers: an invisible button over the words, which a mouse passes through */
+  .tg { position: fixed; margin: 0; padding: 0; border: 0; background: transparent; color: transparent; pointer-events: none; border-radius: 6px; }
+  .lk:focus, .tg:focus { outline: none; }
+  .lk:focus-visible { outline: 2px solid var(--ink); outline-offset: 4px; }
+  .tg:focus-visible { outline: 2px solid var(--ink); outline-offset: 10px; }
   .ctl { position: fixed; left: 50%; transform: translateX(-50%); bottom: 24px; display: flex; gap: 14px; align-items: center;
          font: 11px "Space Mono", ui-monospace, Menlo, monospace; letter-spacing: .04em; }
   .hint { color: rgba(13,13,13,.35); }
@@ -45,21 +55,24 @@
   .plain p { font: 700 17px/1.6 "Space Mono", ui-monospace, monospace; margin: 0 0 1.4em; }
   .plain a { color: var(--ink); font: 700 17px "Space Mono", ui-monospace, monospace; }
   body.nogl .plain { display: block; }
-  body.nogl canvas, body.nogl .lk, body.nogl .ctl, body.nogl .hint { display: none; }
+  body.nogl canvas, body.nogl .lk, body.nogl .ctl, body.nogl .hint, body.nogl .tg, body.nogl .sr { display: none; }
 </style>
 </head>
 <body>
 <canvas id="c" aria-hidden="true"></canvas>
+<main>
 <h1 class="sr">Matthew Peak</h1>
 <p class="sr">Software engineer and trader in New York. Previously built OTC derivatives risk systems at Goldman Sachs and co-founded an algorithmic market-making firm. Now building agents.</p>
-<a class="lk" href="https://github.com/matthewpeak" target="_blank" rel="noopener" aria-label="GitHub">github</a>
-<a class="lk" href="https://www.linkedin.com/in/matthew-peak-450b624b/" target="_blank" rel="noopener" aria-label="LinkedIn">linkedin</a>
+<button type="button" class="tg" id="tg" hidden>Show bio</button>
+<a class="lk" href="https://github.com/matthewpeak" target="_blank" rel="noopener" aria-label="GitHub (opens in a new tab)">github</a>
+<a class="lk" href="https://www.linkedin.com/in/matthew-peak-450b624b/" target="_blank" rel="noopener" aria-label="LinkedIn (opens in a new tab)">linkedin</a>
 <div class="plain">
   <h1>Matthew Peak</h1>
   <p>Software engineer and trader in New York. Previously built OTC derivatives risk systems at Goldman Sachs and co-founded an algorithmic market-making firm. Now building agents.</p>
   <a href="https://github.com/matthewpeak" target="_blank" rel="noopener">github</a> &nbsp;
   <a href="https://www.linkedin.com/in/matthew-peak-450b624b/" target="_blank" rel="noopener">linkedin</a>
 </div>
+</main>
 
 <script>
 const DEBUG = /debug/.test(location.hash);
@@ -81,6 +94,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
 
   const canvas = document.getElementById('c');
   const linkEls = [...document.querySelectorAll('.lk')];
+  const tgEl = document.getElementById('tg');
   const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
   const gl = canvas.getContext('webgl2', { antialias: false, preserveDrawingBuffer: DEBUG });
   if (!gl) { document.body.classList.add('nogl'); return; }
@@ -3651,10 +3665,25 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
   let warmed = false;
   function warm() { if (warmed || busy) return; warmed = true; const k = to; plan(1, 2, null); plan(2, 1, null); plan(k, k); }
   let lastOrigin = null;
+  function placeToggle() {
+    if (!L || to === 0) return;
+    let last = -1, x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+    for (const g of L.glyphs) if (g.state === to) last = Math.max(last, g.line);
+    for (const g of L.glyphs) {
+      if (g.state !== to || (to === 2 && g.line === last)) continue;
+      const t = to === 1 ? g.y - L.fs * 0.78 : g.y - L.bfs, b = to === 1 ? g.y + L.fs * 0.08 : g.y + L.bfs * 0.35;
+      x0 = Math.min(x0, g.x); x1 = Math.max(x1, g.x + g.w); y0 = Math.min(y0, t); y1 = Math.max(y1, b);
+    }
+    if (x1 < x0) return;
+    Object.assign(tgEl.style, { left: x0 + 'px', top: y0 + 'px', width: (x1 - x0) + 'px', height: (y1 - y0) + 'px' });
+    tgEl.textContent = to === 1 ? 'Show bio' : 'Show name';
+    tgEl.hidden = false;
+  }
   function go(f, t, origin) {
     from = f; to = t; t0 = null; tau = 0; tauA = null; busy = true; lastOrigin = origin || null;
     plan(f, t, lastOrigin);
     linkEls.forEach(el => el.classList.remove('on'));
+    placeToggle();
     if (!running) { running = true; requestAnimationFrame(frame); }
   }
   function rebuild() {
@@ -3665,6 +3694,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     build();
     if (!noFX) { allocBeads(); prewarmBeads(); }
     needleBuild();
+    placeToggle();
   }
   while (innerWidth < 50 || innerHeight < 50) await new Promise(r => requestAnimationFrame(r));
   rebuild();
@@ -3689,6 +3719,11 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
   canvas.addEventListener('pointerleave', () => { cx_ = cy_ = -1e4; setCursor(); });
   setInterval(setCursor, 200);   // catches the end of a transition (the words have moved under a still pointer)
   canvas.addEventListener('click', e => { if (!busy && to !== 0 && overText(e.clientX, e.clientY)) { go(to, to === 1 ? 2 : 1, [e.clientX, e.clientY]); canvas.style.cursor = 'default'; } });
+  tgEl.addEventListener('click', () => {
+    if (busy || to === 0) return;
+    const r = tgEl.getBoundingClientRect();
+    go(to, to === 1 ? 2 : 1, [r.left + r.width / 2, r.top + r.height / 2]);
+  });
   let rt;
   addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(() => { rebuild(); if (!busy) plan(to, to); else plan(from, to, lastOrigin); }, 150); });
   if (DEBUG) {
