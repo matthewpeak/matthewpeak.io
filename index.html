@@ -152,6 +152,11 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
       if (MW(t) > maxW && line) { bioLines.push(line); line = w; } else line = t;
     }
     if (line) bioLines.push(line);
+    const nb = bioLines.length;
+    if (nb > 1 && !bioLines[nb - 1].includes(' ')) {
+      const prev = bioLines[nb - 2].split(' ');
+      if (prev.length > 2) { bioLines[nb - 1] = prev.pop() + ' ' + bioLines[nb - 1]; bioLines[nb - 2] = prev.join(' '); }
+    }
     const gap = bfs * 1.4;
     const bioH = bioLines.length * lh + gap + lh;
     const top = cy - bioH / 2;
@@ -201,8 +206,9 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     const bh = Math.min(H, Math.ceil(Math.max(nameBot, linkY + bfs) + Mg)) - by;
 
     linkEls.forEach((el, i) => {
-      el.style.left = (linkX[i] - 4) + 'px'; el.style.top = (linkY - bfs * 1.1) + 'px';
-      el.style.width = (lw[i] + 8) + 'px'; el.style.height = (bfs * 1.6) + 'px';
+      const hh = Math.max(bfs * 1.6, 44), t0 = Math.max(linkY - bfs * 0.35 - hh / 2, linkY - bfs * 1.25);
+      el.style.left = (linkX[i] - 8) + 'px'; el.style.top = t0 + 'px';
+      el.style.width = (lw[i] + 16) + 'px'; el.style.height = hh + 'px';
     });
 
     L = { glyphs, words, nameLetters, fs, bfs, box: [bx, by, bw, bh], center: [W / 2, cy],
@@ -1618,7 +1624,8 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     float cov = smoothstep(-0.6, 0.6, f.x);
     // the ink sits on the page: a thin dark line where it meets the paper, nothing floating
     float out_ = max(-f.x, 0.0);
-    vec3 col = BG * (1.0 - 0.2 * exp(-out_ / 1.1) - 0.05 * exp(-out_ / (6.0 * sz + 1.0)));
+    float hk = sz > 0.9 ? ss(4.8, 7.2, uNameW) : ss(0.29, 0.4, sz);
+    vec3 col = BG * (1.0 - hk * (0.2 * exp(-out_ / 1.1) + 0.05 * exp(-out_ / (6.0 * sz + 1.0))));
     vec3 paper = col, inkL = col;
     if (cov > 0.0) {
       float e = mix(0.5, 0.8, sz);
@@ -1633,7 +1640,8 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
       float fr = 0.05 + 0.95 * pow(1.0 - max(dot(n, V), 0.0), 5.0);
       float rimGain = mix(0.45, 1.0, ss(0.3, 0.6, sz));     // keep the small text dark enough to read
       // the big name gets brighter lights, so the softbox reads as a real highlight sliding along each rounded stroke
-      vec3 ink = vec3(0.012) * (1.0 - fr) + env(r, mix(1.0, 3.2, ss(0.6, 0.95, sz))) * fr * rimGain;
+      float sg = mix(1.0, 3.2, ss(0.6, 0.95, sz)) * (sz > 0.9 ? mix(0.3, 1.0, ss(4.8, 9.0, uNameW)) : 1.0);
+      vec3 ink = vec3(0.012) * (1.0 - fr) + env(r, sg) * fr * rimGain;
       inkL = ink;
       col = mix(col, ink, cov);
     }
