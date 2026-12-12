@@ -1875,7 +1875,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     pourK: 0.045,                    // last of the creature pouring home: at most this x letter area x e^(mass/0.1) per s
     refillPar: 2,                    // letters rebuilding at once (when more than two wait)
     vFront: 7.0,                     // fastest the front moves while eating, x U per s
-    vLead: 30.0,                     // ... and before it reaches the ink, x U per s
+    vLead: 55.0,                     // ... and before it reaches the ink, x U per s
     nLo: 1.0, sLo: 2.6,              // the bite's shape: noise amplitude and wavelength, x U
     nHi: 0.14, sHi: 0.42,            // fine eaten detail along the edge: amplitude and wavelength, x U
     round: 0.2,                      // rounding where the front meets a stroke's edge, x U
@@ -2036,12 +2036,40 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
   function disStart(g, P) { const it = disBuild(g, P); for (;;) { const r = it.next(); if (r.done) return r.value; } }
   // advance the builds in progress within a few ms; a finished one becomes the letter's dissolve
   const JOBS = new Map();
+  let PRE = null;   // { g, P, it, d }: a dissolve built ahead for the letter the pointer is nearing
   function disStep() {
     const t0 = performance.now();
     for (const [li, J] of JOBS) {
       while (performance.now() - t0 < CFG.buildMs) { const r = J.it.next(); if (r.done) { r.value.t0 = J.t0; DR.set(li, r.value); JOBS.delete(li); break; } }
       if (performance.now() - t0 >= CFG.buildMs) break;
     }
+    // what is left of the frame's budget goes to the spare build
+    if (PRE && PRE.it) while (performance.now() - t0 < CFG.buildMs) { const r = PRE.it.next(); if (r.done) { PRE.d = r.value; PRE.it = null; break; } }
+  }
+  // the spare build follows the pointer: the nearest name letter within reach (not one already dissolving or refilling),
+  // from the point of its edge nearest the pointer; a new one is started only when the letter or that point has moved on
+  let preAt = -1, preWarm = false;
+  function preAim(px, py) {
+    if (SB.t - preAt < 0.08) return; preAt = SB.t;
+    let best = null, bd = 1e9;
+    for (const g of L.nameLetters) {
+      if (g.state !== to || !g.sdf || !g.dz || DR.has(g.li) || JOBS.has(g.li)) continue;
+      const dx = Math.max(g.x - px, 0, px - (g.x + g.w)), dy = Math.max(0, Math.abs(py - g.cy) - L.fs * 0.45), dd = Math.hypot(dx, dy);
+      if (dd < bd) { bd = dd; best = g; }
+    }
+    if (!best || bd > L.fs * 0.6) return;
+    const P = nearestEdge(best, px, py) || [best.cx, best.cy];
+    if (PRE && PRE.g === best && Math.hypot(PRE.P[0] - P[0], PRE.P[1] - P[1]) < L.fs * 0.2) return;
+    PRE = { g: best, P, it: disBuild(best, P), d: null };
+  }
+  // the spare build, if it is finished, for this letter, and from near where the pointer now meets it
+  function preTake(g, px, py) {
+    if (!PRE || PRE.g !== g || !PRE.d) return null;
+    const P = nearestEdge(g, px, py) || [g.cx, g.cy];
+    if (Math.hypot(PRE.P[0] - P[0], PRE.P[1] - P[1]) > L.fs * 0.3) return null;
+    const d = PRE.d; PRE = null;
+    d.t0 = SB.t; disUpload(d);   // (its eat order goes back on the texture, in case another build of this letter has been there since)
+    return d;
   }
   function disUpload(d) {
     const g = d.g, z = g.dz, c = g.c, b = DIS.buf, Wt = DIS.w;
@@ -3408,9 +3436,17 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
       // the touched letter dissolves toward its floor, easing in, and easing to a stop there
       if (g) {
         let d = DR.get(g.li);
-        if (!d && !JOBS.has(g.li)) JOBS.set(g.li, { it: disBuild(g, nearestEdge(g, px, py) || [g.cx, g.cy]), t0: SB.t });
+        if (!d && !JOBS.has(g.li)) {
+          const pd = preTake(g, px, py);
+          if (pd) DR.set(g.li, pd);
+          else { if (PRE && PRE.g === g) PRE = null; JOBS.set(g.li, { it: disBuild(g, nearestEdge(g, px, py) || [g.cx, g.cy]), t0: SB.t }); }
+        }
       }
       for (const li of JOBS.keys()) if (!g || g.li !== li) JOBS.delete(li);   // (attention moved on before it was ready)
+      if (present) preAim(px, py);
+      // once, after the intro: one build in the spare slot, so the first hover does not wait for the browser to compile it
+      else if (!preWarm && !JOBS.size && !PRE && L.nameLetters.length) { preWarm = true; const w = L.nameLetters[L.nameLetters.length - 1]; if (w.sdf && w.dz) PRE = { g: w, P: [w.cx, w.y], it: disBuild(w, [w.cx, w.y]), d: null }; }
+      if (PRE && DR.has(PRE.g.li)) PRE = null;
       disStep();
       if (g && DR.get(g.li)) {
         const d = DR.get(g.li);
@@ -3420,7 +3456,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
         // (dissolving the whole letter the front runs on at full speed to the very end, so the last of it goes crisply and no
         // thin outline is left lingering at the far tips; easing to a stop is only for a floor short of the whole letter)
         const ease = CFG.floor >= 1 ? 1 : 0.1 + 0.9 * ss01(0, 0.12 * d.Af, rem);
-        const R1 = Math.min(d.Rf, d.R + dt * frontV(d, d.R, d.Af / CFG.drainTime) * ss01(0, 0.3, d.dwell) * ease);
+        const R1 = Math.min(d.Rf, d.R + dt * frontV(d, d.R, d.Af / CFG.drainTime) * ss01(0, 0.1, d.dwell) * ease);
         if (R1 > d.R) { emit(d, d.R, R1, false); d.R = d.RL = R1; }
       }
       // rebuilding: of the letters not touched, the ones that began dissolving first come back first. A launch front runs a
@@ -3697,7 +3733,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
   function rebuild() {
     if (innerWidth < 50 || innerHeight < 50) return;
     layout();
-    DR.clear(); PT.list = []; SB.act = null; SB.eel = null; SW.m = []; SW.nO = SW.nU = SW.nS = 0;   // the letters were rebuilt: start clean
+    DR.clear(); PRE = null; PT.list = []; SB.act = null; SB.eel = null; SW.m = []; SW.nO = SW.nU = SW.nS = 0;   // the letters were rebuilt: start clean
     canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
     build();
     if (!noFX) { allocBeads(); prewarmBeads(); }
