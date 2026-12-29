@@ -44,6 +44,7 @@
   .tg { position: fixed; margin: 0; padding: 0; border: 0; background: transparent; color: transparent; pointer-events: none; border-radius: 6px; }
   .lk:focus, .tg:focus { outline: none; }
   .lk:focus-visible { outline: 2px solid var(--ink); outline-offset: 4px; }
+  .lk.on:focus-visible { outline-offset: -7px; }   /* the target is taller than the words: keep the ring close to them */
   .tg:focus-visible { outline: 2px solid var(--ink); outline-offset: 10px; }
   .ctl { position: fixed; left: 50%; transform: translateX(-50%); bottom: 24px; display: flex; gap: 14px; align-items: center;
          font: 11px "Space Mono", ui-monospace, Menlo, monospace; letter-spacing: .04em; }
@@ -66,11 +67,14 @@
 <h1 class="sr">Matthew Peak</h1>
 <p class="sr">Software engineer and trader in New York. Previously built OTC derivatives risk systems at Goldman Sachs and co-founded an algorithmic market-making firm. Now building agents.</p>
 <button type="button" class="tg" id="tg" hidden>Show bio</button>
+<h2 class="sr">Projects</h2>
+<a class="lk" href="https://norn.matthewpeak.io/" target="_blank" rel="noopener" aria-label="Norn, a living family tree (opens in a new tab)">norn, a living family tree</a>
 <a class="lk" href="https://github.com/matthewpeak" target="_blank" rel="noopener" aria-label="GitHub (opens in a new tab)">github</a>
 <a class="lk" href="https://www.linkedin.com/in/matthew-peak-450b624b/" target="_blank" rel="noopener" aria-label="LinkedIn (opens in a new tab)">linkedin</a>
 <div class="plain">
   <h1>Matthew Peak</h1>
   <p>Software engineer and trader in New York. Previously built OTC derivatives risk systems at Goldman Sachs and co-founded an algorithmic market-making firm. Now building agents.</p>
+  <p>projects: <a href="https://norn.matthewpeak.io/" target="_blank" rel="noopener">norn, a living family tree</a></p>
   <a href="https://github.com/matthewpeak" target="_blank" rel="noopener">github</a> &nbsp;
   <a href="https://www.linkedin.com/in/matthew-peak-450b624b/" target="_blank" rel="noopener">linkedin</a>
 </div>
@@ -85,6 +89,9 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
 (async () => {
   const NAME = 'Matthew Peak';
   const BIO = 'Software engineer and trader in New York. Previously built OTC derivatives risk systems at Goldman Sachs and co-founded an algorithmic market-making firm. Now building agents.';
+  // one line per project under the bio, the whole line its link; then github and linkedin side by side.
+  // The .lk elements in the page follow the same order: projects first, then links
+  const PLABEL = 'projects:', PROJECTS = ['norn, a living family tree'];
   const LINKS = ['github', 'linkedin'];
   // type: Evangelion-style title cards (heavy Japanese mincho, squeezed narrow, all caps) over a terminal mono
   const TYPES = {
@@ -97,6 +104,13 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
   const canvas = document.getElementById('c');
   const linkEls = [...document.querySelectorAll('.lk')];
   const tgEl = document.getElementById('tg');
+  // norn's line under the pointer (or the keyboard, or a finger): its four letters take its family tree's four thread
+  // colours, one after the other, and give them back the same way
+  const tintK = new Float32Array(4); let tintOn = false, tintAt = 0;
+  function tintStep(dt) {
+    tintAt = reduced ? (tintOn ? 1 : 0) : Math.max(0, Math.min(1, tintAt + (tintOn ? dt : -dt) / 0.45));
+    for (let i = 0; i < 4; i++) { const u = Math.max(0, Math.min(1, (tintAt - i * 0.16) / 0.52)); tintK[i] = u * u * (3 - 2 * u); }
+  }
   const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
   const gl = canvas.getContext('webgl2', { antialias: false, preserveDrawingBuffer: DEBUG });
   if (!gl) { document.body.classList.add('nogl'); return; }
@@ -158,8 +172,8 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
       const prev = bioLines[nb - 2].split(' ');
       if (prev.length > 2) { bioLines[nb - 1] = prev.pop() + ' ' + bioLines[nb - 1]; bioLines[nb - 2] = prev.join(' '); }
     }
-    const gap = bfs * 1.4;
-    const bioH = bioLines.length * lh + gap + lh;
+    const gap = bfs * 2.1, step = Math.max(44, bfs * 2.2);   // (44 px apart, so that each line's touch target is its own)
+    const bioH = bioLines.length * lh + gap + lh + PROJECTS.length * step + bfs * 0.6;
     const top = cy - bioH / 2;
 
     const glyphs = [], words = [], nameLetters = [];
@@ -187,13 +201,16 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     const midX = t => { setFont(m, t.F); return (W - MW(t.s)) / 2; };
     nameLines.forEach((t, i) => place(t, NF, midX({ F: NF, s: t }), cy + fs * 0.35 + (i - (nameLines.length - 1) / 2) * nameLH, 1, fs, i));
     bioLines.forEach((t, i) => place(t, BF, midX({ F: BF, s: t }), top + bfs + i * lh, 2, bfs, 10 + i));
-    const linkY = top + bfs + (bioLines.length - 1) * lh + gap + bfs * 0.3;
+    const labY = top + bfs + (bioLines.length - 1) * lh + gap + bfs * 0.3, projY = labY + lh, linkY = projY + PROJECTS.length * step;
     // the links sit together on their own line under the bio, each its own liquid word
     setFont(m, BF);
     const lw = LINKS.map(t => MW(t)), lgap = bfs * 2.2;
     let lx = (W - (lw[0] + lgap + lw[1])) / 2;
-    const linkX = [];
-    LINKS.forEach((t, i) => { linkX.push(lx); place(t, BF, lx, linkY, 2, bfs, 10 + bioLines.length); lx += lw[i] + lgap; });
+    let tint0 = -100;   // (the letter index of norn's n)
+    const spots = [];   // each link's x, baseline and width, in the order of the .lk elements
+    place(PLABEL, BF, (W - MW(PLABEL)) / 2, labY, 2, bfs, 10 + bioLines.length);
+    PROJECTS.forEach((t, i) => { const w = MW(t), x = (W - w) / 2, y = projY + i * step; spots.push([x, y, w]); if (i === 0) tint0 = BIO0 + glyphs.length - nameLetters.length; place(t, BF, x, y, 2, bfs, 11 + bioLines.length + i); });
+    LINKS.forEach((t, i) => { spots.push([lx, linkY, lw[i]]); place(t, BF, lx, linkY, 2, bfs, 11 + bioLines.length + PROJECTS.length); lx += lw[i] + lgap; });
     setFont(m, BF);
     let bioW = 0; for (const t of bioLines) bioW = Math.max(bioW, MW(t));
 
@@ -246,12 +263,12 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     }
 
     linkEls.forEach((el, i) => {
-      const hh = Math.max(bfs * 1.6, 44), t0 = Math.max(linkY - bfs * 0.35 - hh / 2, linkY - bfs * 1.25);
-      el.style.left = (linkX[i] - 8) + 'px'; el.style.top = t0 + 'px';
-      el.style.width = (lw[i] + 16) + 'px'; el.style.height = hh + 'px';
+      const [x, y, w] = spots[i], hh = Math.max(bfs * 1.6, 44), t0 = y - bfs * 0.35 - hh / 2;
+      el.style.left = (x - 12) + 'px'; el.style.top = t0 + 'px';
+      el.style.width = (w + 24) + 'px'; el.style.height = hh + 'px';
     });
 
-    L = { glyphs, words, nameLetters, bioGlyphs, byState: { 1: nameLetters, 2: bioGlyphs }, hitRects,
+    L = { tint0, glyphs, words, nameLetters, bioGlyphs, byState: { 1: nameLetters, 2: bioGlyphs }, hitRects,
           fs, bfs, box: [bx, by, bw, bh], nBox: [nbx, nby, nbw, nbh], bBox: [bbx, bby, bbw, bbh], center: [W / 2, cy],
           nameBox: [nMinX, nameTop, nMaxX, nameBot], bioBox: [(W - bioW) / 2, top, (W + bioW) / 2, linkY + bfs * 0.3] };
   }
@@ -1174,6 +1191,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
   uniform vec4 uNameBox, uBioBox, uPBox;
   uniform vec2 uMask, uView, uKp, uSp;
   uniform float uDpr, uHpx, uT, uTau, uBusy, uNameW, uPB;
+  uniform int uTint0; uniform vec4 uTintK;   // the hovered project's first letter, and how far each of its four letters is into colour
   uniform vec3 uMouse;
   uniform int uDrN;
   uniform vec4 uDr[6], uDr2[6];
@@ -1396,7 +1414,10 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
       float fr = 0.05 + 0.95 * pow(1.0 - max(dot(n, V), 0.0), 5.0);
       float rimGain = mix(0.45, 1.0, ss(0.3, 0.6, sz));
       float sg = mix(1.0, 3.2, ss(0.6, 0.95, sz)) * (sz > 0.9 ? mix(0.3, 1.0, ss(4.8, 9.0, uNameW)) : 1.0);
-      vec3 ink = vec3(0.012) * (1.0 - fr) + env(r, sg) * fr * rimGain;
+      vec3 body = vec3(0.012);
+      int tk = pCh >= 2 ? pLi - uTint0 : -1;
+      if (tk >= 0 && tk < 4) body = mix(body, tk == 0 ? vec3(0.13, 0.33, 0.95) : tk == 1 ? vec3(0.0, 0.58, 0.44) : tk == 2 ? vec3(0.88, 0.1, 0.3) : vec3(0.9, 0.53, 0.0), uTintK[tk]);
+      vec3 ink = body * (1.0 - fr) + env(r, sg) * fr * rimGain;
       inkL = ink;
       col = mix(col, ink, cov);
     }
@@ -1520,7 +1541,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   }
   const U = {};
-  ['uNameSdf','uNameId','uNameHole','uLet','uBioSdf','uBioId','uBioHole','uDis','uBB','uBS','uNameBox','uBioBox','uPBox','uMask','uView','uKp','uSp','uDpr','uHpx','uT','uTau','uBusy','uNameW','uPB','uMouse','uDrN','uDr','uDr2'].forEach(k => U[k] = gl.getUniformLocation(prog, k));
+  ['uNameSdf','uNameId','uNameHole','uLet','uBioSdf','uBioId','uBioHole','uDis','uBB','uBS','uNameBox','uBioBox','uPBox','uMask','uView','uKp','uSp','uDpr','uHpx','uT','uTau','uBusy','uNameW','uPB','uMouse','uDrN','uDr','uDr2','uTint0','uTintK'].forEach(k => U[k] = gl.getUniformLocation(prog, k));
   // bind static sampler uniforms once
   gl.useProgram(prog);
   gl.uniform1i(U.uNameSdf, 0); gl.uniform1i(U.uNameId, 1); gl.uniform1i(U.uNameHole, 2); gl.uniform1i(U.uLet, 3);
@@ -3418,6 +3439,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     gl.uniform3f(U.uMouse, mouse.x, mouse.y, mouse.ts);
     gl.uniform2f(U.uView, W, H);
     gl.uniform1f(U.uNameW, L.fs * 0.06);
+    gl.uniform1i(U.uTint0, L.tint0); gl.uniform4fv(U.uTintK, tintK);
     gl.uniform1i(U.uDrN, drCount);
     if (drCount) { gl.uniform4fv(U.uDr, drU); gl.uniform4fv(U.uDr2, dr2U); }
     gl.uniform1f(U.uPB, pb ? 1 : 0);
@@ -3462,6 +3484,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
       tau = tauA;
     }
     if (!simHold) simStep(dt);
+    tintStep(dt);
     const act = busy && tau <= endT && !fxBroken;
     if (act) trBeads(Math.max(0, tau));
     else { SW.nO = SW.baseO || 0; SW.nS = SW.baseS || 0; }
@@ -3496,7 +3519,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     const gs = L.byState[to]; if (!gs) return;
     for (const g of gs) last = Math.max(last, g.line);
     for (const g of gs) {
-      if (to === 2 && g.line === last) continue;
+      if (to === 2 && g.line >= last - PROJECTS.length - 1) continue;   // (the projects and links are not part of the switch)
       const t = to === 1 ? g.y - L.fs * 0.78 : g.y - L.bfs, b = to === 1 ? g.y + L.fs * 0.08 : g.y + L.bfs * 0.35;
       x0 = Math.min(x0, g.x); x1 = Math.max(x1, g.x + g.w); y0 = Math.min(y0, t); y1 = Math.max(y1, b);
     }
@@ -3509,6 +3532,7 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
     from = f; to = t; t0 = null; tau = 0; tauA = null; busy = true; lastOrigin = origin || null;
     plan(f, t, lastOrigin);
     linkEls.forEach(el => el.classList.remove('on'));
+    tintOn = false;
     placeToggle();
     if (!running && !hidden) { last = 0; running = true; requestAnimationFrame(frame); }
   }
@@ -3543,6 +3567,10 @@ addEventListener('unhandledrejection', e => showErr(e.reason));
   canvas.addEventListener('pointermove', e => { cx_ = e.clientX; cy_ = e.clientY; setCursor(); });
   canvas.addEventListener('pointerleave', () => { cx_ = cy_ = -1e4; setCursor(); });
   canvas.addEventListener('click', e => { if (!busy && to !== 0 && overText(e.clientX, e.clientY)) { go(to, to === 1 ? 2 : 1, [e.clientX, e.clientY]); canvas.style.cursor = 'default'; } });
+  const tint = on => { if (on && (busy || to !== 2)) return; tintOn = on; if (!running && !hidden) { last = 0; running = true; requestAnimationFrame(frame); } };
+  const nornEl = linkEls[0];
+  nornEl.addEventListener('pointerenter', () => tint(true)); nornEl.addEventListener('pointerleave', () => tint(false));
+  nornEl.addEventListener('focus', () => { if (nornEl.matches(':focus-visible')) tint(true); }); nornEl.addEventListener('blur', () => tint(false));
   tgEl.addEventListener('click', () => {
     if (busy || to === 0) return;
     const r = tgEl.getBoundingClientRect();
